@@ -176,15 +176,25 @@ async fn container_ip(id: &str) -> Option<String> {
         .args([
             "inspect",
             "--format",
-            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
             id,
         ])
         .output()
         .await
         .ok()?;
 
-    let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if ip.is_empty() { None } else { Some(ip) }
+    first_ip(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Pick one address from `docker inspect`'s space-separated, one-per-network
+/// list. A container attached to several networks has several, and gluing
+/// them together ("172.18.0.5172.19.0.3") made a route nothing could reach.
+/// The first one is also what `dip proxy sync` settles on.
+fn first_ip(inspect_output: &str) -> Option<String> {
+    inspect_output
+        .split_whitespace()
+        .find(|token| token.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
 }
 
 /// Parse `"domain:port"` or `"domain"` → `(domain, port)`.
@@ -202,6 +212,20 @@ fn parse_host_value(value: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_ip_takes_one_address_from_a_multi_network_container() {
+        assert_eq!(first_ip("172.18.0.5 \n"), Some("172.18.0.5".to_string()));
+        assert_eq!(
+            first_ip("172.18.0.5 172.19.0.3 \n"),
+            Some("172.18.0.5".to_string())
+        );
+        // A network the container is attached to but has no address on yet
+        // prints an empty field; the template's separator keeps it apart.
+        assert_eq!(first_ip(" 172.19.0.3 \n"), Some("172.19.0.3".to_string()));
+        assert_eq!(first_ip("\n"), None);
+        assert_eq!(first_ip("<no value> \n"), None);
+    }
 
     #[test]
     fn parse_host_with_port() {
