@@ -199,9 +199,13 @@ fn main() {
                 input_path,
                 service,
             } => commands::db::run_import(&input_path, service.as_deref(), v, nc),
-            DbCommands::Migrate { from, to, tables } => {
-                commands::db::run_migrate(&from, &to, tables.as_deref(), v, nc)
-            }
+            DbCommands::Migrate { from, to, tables } => exit_with(commands::db::run_migrate(
+                &from,
+                &to,
+                tables.as_deref(),
+                v,
+                nc,
+            )),
             DbCommands::Console { service } => {
                 exit_with(commands::db::run_console(service.as_deref(), v, nc))
             }

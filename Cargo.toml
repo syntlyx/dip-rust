@@ -30,8 +30,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tower-service = "0.3"
 
 # DB migration
-sqlx = { version = "0.9", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls", "time", "rust_decimal", "json"] }
-rust_decimal = "1"
+sqlx = { version = "0.9", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls", "time", "json"] }
 # Only TryStreamExt::try_next over sqlx's row stream; sqlx already builds
 # futures-util, so this adds nothing (the `futures` facade pulled an executor).
 futures-util = { version = "0.3", default-features = false }

@@ -2,11 +2,37 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::{DbBackend, DbConfig, DumpFormat, exec_dump, exec_import, gzip_output_requested};
+use super::{DbBackend, DbConfig, ImportFraming, exec_dump, exec_import};
 use crate::runtime::container_exec_command;
 use crate::utils::output::Output;
 
 pub struct MySqlBackend;
+
+/// The command that runs MySQL's client program `program` in the container,
+/// or MariaDB's name for it where the MySQL one is missing.
+///
+/// MariaDB 11 images no longer ship `mysql` or `mysqldump`, only `mariadb`
+/// and `mariadb-dump`; 10.x ships both, and MySQL images only the first. The
+/// container's own shell picks: it is there in every one of those images.
+fn client(program: &str, args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mariadb = match program {
+        "mysql" => "mariadb",
+        "mysqldump" => "mariadb-dump",
+        "mysqladmin" => "mariadb-admin",
+        other => other,
+    };
+    let mut command = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"if command -v "$1" >/dev/null 2>&1; then p=$1; else p=$2; fi; shift 2; exec "$p" "$@""#
+            .to_string(),
+        "sh".to_string(),
+        program.to_string(),
+        mariadb.to_string(),
+    ];
+    command.extend(args);
+    command
+}
 
 impl DbBackend for MySqlBackend {
     fn name(&self) -> &str {
@@ -15,12 +41,14 @@ impl DbBackend for MySqlBackend {
 
     fn console_cmd(&self, config: &DbConfig) -> Vec<String> {
         // Password is NOT passed here — it comes via console_env() as MYSQL_PWD.
-        vec![
-            "mysql".into(),
-            "-u".into(),
-            config.user.clone(),
-            config.db_name.clone(),
-        ]
+        client(
+            "mysql",
+            [
+                "-u".to_string(),
+                config.user.clone(),
+                config.db_name.clone(),
+            ],
+        )
     }
 
     // MYSQL_PWD is passed via `docker exec -e`, so the password never appears in
@@ -43,7 +71,6 @@ impl DbBackend for MySqlBackend {
             output_path.display()
         ));
 
-        let gz = gzip_output_requested(output_path);
         let env_pairs = vec![("MYSQL_PWD".to_string(), config.password.clone())];
         let runtime = runtime.to_string();
         let cid = container_id.to_string();
@@ -53,19 +80,7 @@ impl DbBackend for MySqlBackend {
         exec_dump(
             output_path,
             move || {
-                let command_args = if gz {
-                    // Pipe requires sh -c; password is in -e (not in the shell string).
-                    vec![
-                        "sh".to_string(),
-                        "-c".to_string(),
-                        "mysqldump -u\"$1\" \"$2\" | gzip".to_string(),
-                        "sh".to_string(),
-                        user,
-                        db,
-                    ]
-                } else {
-                    vec!["mysqldump".to_string(), format!("-u{user}"), db]
-                };
+                let command_args = client("mysqldump", [format!("-u{user}"), db]);
                 container_exec_command(&runtime, &cid, &env_pairs, false, &command_args)
             },
             out,
@@ -91,31 +106,61 @@ impl DbBackend for MySqlBackend {
         let user = config.user.clone();
         let db = config.db_name.clone();
 
+        // dip sends the session setup and the final COMMIT itself, around the
+        // dump. The COMMIT goes out only after the whole dump did: with
+        // autocommit off, an import that stops early — an SQL error, a gzip
+        // file cut short — leaves its row changes uncommitted.
+        let framing = ImportFraming {
+            before: "SET SESSION autocommit=0; SET SESSION unique_checks=0; \
+                     SET SESSION foreign_key_checks=0; SET SESSION sql_log_bin=0;\n",
+            after: "\nCOMMIT;\n",
+            count_errors: false,
+        };
+
         exec_import(
             input_path,
-            move |dump_format| {
-                let setup = "SET SESSION autocommit=0; SET SESSION unique_checks=0; \
-                             SET SESSION foreign_key_checks=0; SET SESSION sql_log_bin=0;"
-                    .to_string();
-                // Only the reader in the middle of the pipe differs.
-                let reader = match dump_format {
-                    DumpFormat::GzipSql => "gunzip -c",
-                    DumpFormat::Sql => "cat",
-                };
-                let command_args = vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    format!(
-                        "{{ printf '%s\\n' \"$3\"; {reader}; printf '\\nCOMMIT;\\n'; }} | mysql -u\"$1\" \"$2\""
-                    ),
-                    "sh".to_string(),
-                    user,
-                    db,
-                    setup,
-                ];
+            framing,
+            move || {
+                let command_args = client("mysql", [format!("-u{user}"), db]);
                 container_exec_command(&runtime, &cid, &env_pairs, true, &command_args)
             },
             out,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_container_picks_mysql_or_mariadb_by_what_it_has() {
+        let command = client("mysqldump", ["-uroot".to_string(), "shop".to_string()]);
+        assert_eq!(command[..2], ["sh", "-c"]);
+        assert_eq!(
+            command[3..],
+            ["sh", "mysqldump", "mariadb-dump", "-uroot", "shop"]
+        );
+    }
+
+    /// Runs the wrapper in this machine's own shell, with neither name
+    /// installed under the MySQL spelling.
+    #[test]
+    fn the_wrapper_falls_back_to_the_mariadb_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("mariadb-dump");
+        std::fs::write(&fake, "#!/bin/sh\necho \"mariadb-dump $*\"\n").unwrap();
+        crate::utils::ensure_executable(&fake).unwrap();
+
+        let command = client("mysqldump", ["-uroot".to_string(), "shop".to_string()]);
+        let out = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "mariadb-dump -uroot shop\n"
+        );
     }
 }

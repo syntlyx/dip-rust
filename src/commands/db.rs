@@ -211,18 +211,30 @@ pub fn run_console(service: Option<&str>, verbose: bool, no_color: bool) -> Resu
     ctx.rt.compose_stream(&arg_refs, false)
 }
 
+/// Returns the exit status: 0 for a clean run, `EXIT_WITH_WARNINGS` for one
+/// that copied the data but not everything as it was. A script running the
+/// migration has to be able to tell the two apart without reading the output.
 pub fn run_migrate(
     from: &str,
     to: &str,
     tables: Option<&str>,
     verbose: bool,
     no_color: bool,
-) -> Result<()> {
+) -> Result<i32> {
     Runtime::check_daemon()?;
     let project = ProjectConfig::load()?;
-    let project_name = project.project_name.clone();
-    let result = db::migrate::run_migrate(&project, from, to, tables, verbose, no_color);
-    crate::utils::notify::notify_result(result, &project_name, &format!("migrate {from}→{to}"))
+    let operation = format!("{} — migrate {from}→{to}", project.project_name);
+    let (status, outcome) =
+        match db::migrate::run_migrate(&project, from, to, tables, verbose, no_color) {
+            Ok(0) => (Ok(0), "complete".to_string()),
+            Ok(warnings) => (
+                Ok(db::migrate::EXIT_WITH_WARNINGS),
+                format!("finished with {warnings} warning(s)"),
+            ),
+            Err(e) => (Err(e), "failed".to_string()),
+        };
+    crate::utils::notify::send("dip", &format!("{operation} {outcome}"));
+    status
 }
 
 /// Pick the right DbService from the list, honoring `--service` when there are multiple.
@@ -231,12 +243,11 @@ fn resolve_service(
     service: Option<&str>,
     op: &str,
 ) -> Result<db::DbService> {
-    if services.len() == 1 {
-        return Ok(services.remove(0));
-    }
-
-    // Multiple DB services → --service is required
+    // A named service is looked up even when there is only one to choose
+    // from. Taking the only one regardless sent `--service db_test` to `db`
+    // whenever `db_test` happened to be stopped — an import included.
     match service {
+        None if services.len() == 1 => Ok(services.remove(0)),
         Some(name) => {
             let pos = services
                 .iter()
@@ -245,7 +256,7 @@ fn resolve_service(
                     let names: Vec<&str> =
                         services.iter().map(|s| s.service_name.as_str()).collect();
                     anyhow::anyhow!(
-                        "Service '{}' not found. Available DB services: {}",
+                        "No running DB service '{}' — is it started? Running DB services: {}",
                         name,
                         names.join(", ")
                     )
@@ -263,5 +274,53 @@ fn resolve_service(
                 names[0],
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn services(names: &[&str]) -> Vec<db::DbService> {
+        names
+            .iter()
+            .map(|name| db::DbService {
+                service_name: name.to_string(),
+                container_id: format!("id-of-{name}"),
+                backend: Box::new(db::MySqlBackend),
+                config: db::DbConfig {
+                    db_name: "app".to_string(),
+                    password: "secret".to_string(),
+                    user: "root".to_string(),
+                },
+            })
+            .collect()
+    }
+
+    fn resolved(names: &[&str], service: Option<&str>) -> Result<String> {
+        resolve_service(services(names), service, "import").map(|s| s.service_name)
+    }
+
+    #[test]
+    fn the_only_db_service_needs_no_name() {
+        assert_eq!(resolved(&["db"], None).unwrap(), "db");
+        assert_eq!(resolved(&["db"], Some("db")).unwrap(), "db");
+    }
+
+    #[test]
+    fn a_named_service_is_never_swapped_for_the_only_running_one() {
+        // `db_test` is stopped, so only `db` was detected.
+        let error = resolved(&["db"], Some("db_test")).unwrap_err().to_string();
+        assert!(error.contains("No running DB service 'db_test'"), "{error}");
+    }
+
+    #[test]
+    fn several_db_services_need_a_name() {
+        assert_eq!(
+            resolved(&["db", "db_test"], Some("db_test")).unwrap(),
+            "db_test"
+        );
+        let error = resolved(&["db", "db_test"], None).unwrap_err().to_string();
+        assert!(error.contains("--service"), "{error}");
     }
 }

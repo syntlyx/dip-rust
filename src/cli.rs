@@ -434,6 +434,9 @@ pub enum DbCommands {
         service: Option<String>,
     },
     /// Migrate database between MySQL ↔ PostgreSQL (streams rows, no OOM on large DBs)
+    ///
+    /// Exits 0 when everything arrived as it was, 2 when the data was copied
+    /// with warnings (listed in the output), 1 when the migration failed.
     Migrate {
         /// Source service name (run `dip db list` to see available services)
         #[arg(long)]
