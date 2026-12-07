@@ -56,7 +56,7 @@ pub(super) enum Attempt {
 
 /// Exit code convention for "the thing reading our stdout went away",
 /// matching what `docker exec cmd | head` returns (128 + SIGPIPE).
-const EXIT_SIGPIPE: i32 = 141;
+pub(super) const EXIT_SIGPIPE: i32 = 141;
 
 /// Create, run and reap one exec against an already-resolved endpoint.
 pub(super) fn run(endpoint: &Endpoint, spec: &ExecSpec) -> Attempt {
@@ -89,7 +89,8 @@ async fn exec(endpoint: &Endpoint, spec: &ExecSpec<'_>) -> Attempt {
     // better than running the command a second time somewhere else.
     let started = match begin(endpoint, &exec_id).await {
         Ok(started) => started,
-        Err(e) => return Attempt::NotStarted(e),
+        Err(StartFailure::NotRun(e)) => return Attempt::NotStarted(e),
+        Err(StartFailure::Unknown(e)) => return Attempt::Ran(Err(e)),
     };
 
     Attempt::Ran(finish(endpoint, &exec_id, started, spec.interactive).await)
@@ -180,9 +181,18 @@ struct Started {
 /// back a raw full-duplex socket, which sidesteps chunked transfer-encoding
 /// for the output stream and lets stdin flow the other way at the same time.
 ///
-/// Any error here means the request never landed, so the command did not run.
-async fn begin(endpoint: &Endpoint, exec_id: &str) -> Result<Started> {
-    let mut stream = connect(endpoint).await?;
+/// Why an exec could not be started, by what that says about the command.
+enum StartFailure {
+    /// The command did not run: the daemon was never reached, or it answered
+    /// and refused. Another route may be tried.
+    NotRun(anyhow::Error),
+    /// The start request went out and no answer came back. The daemon may
+    /// have acted on it, so trying elsewhere could run the command twice.
+    Unknown(anyhow::Error),
+}
+
+async fn begin(endpoint: &Endpoint, exec_id: &str) -> Result<Started, StartFailure> {
+    let mut stream = connect(endpoint).await.map_err(StartFailure::NotRun)?;
     let body = json!({ "Detach": false, "Tty": false }).to_string();
     let request = format!(
         "POST /exec/{exec_id}/start HTTP/1.1\r\n\
@@ -193,19 +203,40 @@ async fn begin(endpoint: &Endpoint, exec_id: &str) -> Result<Started> {
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
+    // From the first byte written, a failure no longer proves anything: the
+    // request is small enough to have arrived whole before the error did.
     stream
         .write_all(request.as_bytes())
         .await
-        .context("send exec start")?;
+        .context("send exec start")
+        .map_err(StartFailure::Unknown)?;
 
-    let leftover = read_headers(&mut stream).await?;
-    Ok(Started { stream, leftover })
+    let (status, leftover) = read_headers(&mut stream)
+        .await
+        .map_err(StartFailure::Unknown)?;
+    // 101 is the hijack; a 200 would mean the daemon streamed without
+    // upgrading, which frames output the same way. Anything else is the
+    // daemon saying no, in so many words.
+    match status.code {
+        Some(101) | Some(200) => Ok(Started { stream, leftover }),
+        _ => Err(StartFailure::NotRun(anyhow::anyhow!(
+            "exec start returned {}",
+            status.line
+        ))),
+    }
 }
 
-/// Consume the status line and headers, returning the body bytes that arrived
-/// in the same read — with a hijacked stream the daemon can start framing
-/// output into the very packet that carried the response headers.
-async fn read_headers(stream: &mut Pin<Box<dyn ApiStream>>) -> Result<Vec<u8>> {
+/// The status line of a response, and its numeric code when it has one.
+struct Status {
+    line: String,
+    code: Option<u16>,
+}
+
+/// Consume the status line and headers, returning the status and the body
+/// bytes that arrived in the same read — with a hijacked stream the daemon
+/// can start framing output into the very packet that carried the response
+/// headers.
+async fn read_headers(stream: &mut Pin<Box<dyn ApiStream>>) -> Result<(Status, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let end = loop {
@@ -226,15 +257,11 @@ async fn read_headers(stream: &mut Pin<Box<dyn ApiStream>>) -> Result<Vec<u8>> {
     };
 
     let head = String::from_utf8_lossy(&buf[..end]);
-    // 101 is the hijack; a 200 would mean the daemon streamed without
-    // upgrading, which frames output the same way.
-    match status_code(&head) {
-        Some(101) | Some(200) => Ok(buf[end + 4..].to_vec()),
-        _ => anyhow::bail!(
-            "exec start returned {}",
-            head.lines().next().unwrap_or_default().trim()
-        ),
-    }
+    let status = Status {
+        line: head.lines().next().unwrap_or_default().trim().to_string(),
+        code: status_code(&head),
+    };
+    Ok((status, buf[end + 4..].to_vec()))
 }
 
 // ─── output demultiplexing ────────────────────────────────────────────────────
@@ -317,7 +344,13 @@ async fn exit_code(endpoint: &Endpoint, exec_id: &str) -> Result<i32> {
 // ─── plain JSON request/response ──────────────────────────────────────────────
 
 /// One request/response over a fresh connection, using `Connection: close` so
-/// the body ends at EOF and we never have to decode chunked framing.
+/// the response ends at EOF and nothing has to be parsed to find its end.
+///
+/// The body can still arrive chunked: the daemon frames anything over a
+/// couple of kilobytes that way whatever the `Connection` header says. The
+/// exec inspect that carries the exit code repeats the command line, so a
+/// long `dip exec` got a chunked answer, and reading it as plain JSON turned
+/// a command that had just succeeded into "docker API response body".
 async fn json_request(
     endpoint: &Endpoint,
     method: &str,
@@ -346,13 +379,56 @@ async fn json_request(
     let head = String::from_utf8_lossy(&raw[..split]);
     let body = &raw[split + 4..];
 
+    let body = if is_chunked(&head) {
+        std::borrow::Cow::Owned(dechunk(body)?)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+
     let code = status_code(&head).context("malformed docker API status line")?;
     if !(200..300).contains(&code) {
         // The daemon puts the useful part in the body ({"message": "..."}),
         // not the reason phrase.
-        anyhow::bail!("docker API returned {code}: {}", api_message(body));
+        anyhow::bail!("docker API returned {code}: {}", api_message(&body));
     }
-    serde_json::from_slice(body).context("docker API response body")
+    serde_json::from_slice(&body).context("docker API response body")
+}
+
+/// Whether the response headers announce a chunked body.
+fn is_chunked(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+/// Undo chunked transfer-encoding (RFC 9112 §7.1): each chunk is its size in
+/// hex on a line of its own, the bytes, and a line break; a size of zero ends
+/// the body.
+fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len());
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .context("docker API response: chunk size line cut short")?;
+        let size_line = std::str::from_utf8(&body[..line_end])
+            .context("docker API response: chunk size is not text")?;
+        // Anything after a `;` is a chunk extension; none are defined.
+        let size_text = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("docker API response: bad chunk size '{size_text}'"))?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        anyhow::ensure!(body.len() >= size, "docker API response: chunk cut short");
+        out.extend_from_slice(&body[..size]);
+        body = &body[size..];
+        body = body.strip_prefix(b"\r\n").unwrap_or(body);
+    }
 }
 
 /// Numeric status from an HTTP status line ("HTTP/1.1 201 Created" → 201).
@@ -476,6 +552,91 @@ mod tests {
         let (out, err) = pump(&big, 64);
         assert_eq!(out.len(), 5000);
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_chunked_body_is_put_back_together() {
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked";
+        assert!(is_chunked(head));
+        assert!(is_chunked("HTTP/1.1 200 OK\r\ntransfer-encoding:  Chunked"));
+        assert!(!is_chunked("HTTP/1.1 200 OK\r\nContent-Length: 12"));
+        // The word in the status line is not the header.
+        assert!(!is_chunked("HTTP/1.1 500 Transfer-Encoding: chunked"));
+
+        let body = b"10\r\n{\"ExitCode\":3,\"I\r\nb;ext=1\r\nD\":\"abcde\"}\r\n0\r\n\r\n";
+        let whole = dechunk(body).unwrap();
+        assert_eq!(whole, br#"{"ExitCode":3,"ID":"abcde"}"#);
+        let value: Value = serde_json::from_slice(&whole).unwrap();
+        assert_eq!(value["ExitCode"], 3);
+    }
+
+    #[test]
+    fn a_chunked_body_that_was_cut_short_is_an_error() {
+        assert!(dechunk(b"10\r\nonly this much").is_err());
+        assert!(dechunk(b"5\r\nhello\r\n").is_err()); // no final zero chunk
+        assert!(dechunk(b"zz\r\nhello\r\n0\r\n\r\n").is_err());
+        assert_eq!(dechunk(b"0\r\n\r\n").unwrap(), b"");
+    }
+
+    /// A daemon that answers one connection with `response`, or with nothing
+    /// at all when it is empty, and then hangs up.
+    fn daemon_answering(response: &'static [u8]) -> Endpoint {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(response);
+            }
+        });
+        Endpoint::Tcp(address)
+    }
+
+    fn begin_against(endpoint: Endpoint) -> Result<Started, StartFailure> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(begin(&endpoint, "abc123"))
+    }
+
+    #[test]
+    fn a_start_request_that_got_no_answer_may_have_run() {
+        // The daemon took the request and dropped the connection: nobody can
+        // say whether the command ran, so it must not be run again elsewhere.
+        match begin_against(daemon_answering(b"")) {
+            Err(StartFailure::Unknown(_)) => {}
+            Err(StartFailure::NotRun(e)) => panic!("counted as not run: {e}"),
+            Ok(_) => panic!("counted as started"),
+        }
+    }
+
+    #[test]
+    fn a_start_request_the_daemon_refused_did_not_run() {
+        let refusal = b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n";
+        match begin_against(daemon_answering(refusal)) {
+            Err(StartFailure::NotRun(e)) => assert!(e.to_string().contains("409"), "{e}"),
+            Err(StartFailure::Unknown(e)) => panic!("counted as possibly run: {e}"),
+            Ok(_) => panic!("counted as started"),
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_be_reached_ran_nothing() {
+        // Bound and dropped: the port is free, so the connect is refused.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        match begin_against(Endpoint::Tcp(address)) {
+            Err(StartFailure::NotRun(_)) => {}
+            Err(StartFailure::Unknown(e)) => panic!("counted as possibly run: {e}"),
+            Ok(_) => panic!("counted as started"),
+        }
     }
 
     #[test]

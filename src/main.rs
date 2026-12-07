@@ -158,7 +158,10 @@ fn main() {
         )),
 
         // Custom scripts
-        Commands::Run { script, args } => commands::run::run(script.as_deref(), &args, v, nc),
+        Commands::Run { script_and_args } => {
+            let (script, args) = commands::run::split_script(&script_and_args);
+            commands::run::run(script, args, v, nc)
+        }
         Commands::UpdateCommands { template, dry_run } => {
             commands::update_commands::run(template.as_deref(), dry_run, nc)
         }

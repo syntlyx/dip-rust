@@ -70,7 +70,7 @@ pub async fn handle_https(
         .unwrap_or_else(|| "/".to_string());
 
     if is_upgrade_request(&req) {
-        return match super::upstream::proxy_upgrade(req, &upstream).await {
+        return match super::upstream::proxy_upgrade(req, &upstream, &host, client_addr).await {
             Ok(r) => Ok(r),
             Err(e) => {
                 let detail = format_error_chain(e.as_ref());
@@ -116,12 +116,18 @@ pub fn extract_host<B>(req: &Request<B>) -> String {
         .get(hyper::header::HOST)
         .and_then(|v| v.to_str().ok())
     {
-        return host.split(':').next().unwrap_or(host).to_string();
+        return normalize_host(host.split(':').next().unwrap_or(host));
     }
     if let Some(host) = req.uri().host() {
-        return host.to_string();
+        return normalize_host(host);
     }
     String::new()
+}
+
+/// Hostnames are case-insensitive and may be written fully qualified. One
+/// spelling goes to routing, to the logs and to `X-Forwarded-Host`.
+fn normalize_host(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
 fn is_upgrade_request(req: &Request<Incoming>) -> bool {
@@ -270,6 +276,20 @@ mod tests {
                 .as_deref()
                 .map(|source| source as &(dyn std::error::Error + 'static))
         }
+    }
+
+    #[test]
+    fn extract_host_gives_one_spelling_of_a_hostname() {
+        let host_of = |value: &str| {
+            let request = Request::builder()
+                .header(hyper::header::HOST, value)
+                .body(())
+                .unwrap();
+            extract_host(&request)
+        };
+        assert_eq!(host_of("shop.test"), "shop.test");
+        assert_eq!(host_of("Shop.Test:8443"), "shop.test");
+        assert_eq!(host_of("shop.test."), "shop.test");
     }
 
     #[test]

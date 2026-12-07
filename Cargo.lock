@@ -430,6 +430,7 @@ dependencies = [
  "include_dir",
  "libc",
  "rcgen",
+ "ring",
  "rust_decimal",
  "rustls",
  "serde",

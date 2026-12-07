@@ -109,6 +109,8 @@ async fn proxy_http_streaming(
 pub async fn proxy_upgrade(
     mut req: Request<Incoming>,
     upstream: &str,
+    host: &str,
+    client_addr: SocketAddr,
 ) -> Result<Response<RespBody>, BoxError> {
     // Must take the upgrade future before into_parts() consumes the request
     let client_upgrade = hyper::upgrade::on(&mut req);
@@ -122,12 +124,13 @@ pub async fn proxy_upgrade(
         .unwrap_or("/")
         .to_string();
 
-    // Build the forwarded request — keep ALL headers (including upgrade-related ones)
+    // Build the forwarded request — keep the upgrade-related headers, which
+    // an ordinary request loses, and add the forwarding ones.
     let mut upstream_req = Request::builder()
         .method(&parts.method)
         .uri(&path)
         .body(Full::new(body_bytes))?;
-    *upstream_req.headers_mut() = parts.headers;
+    *upstream_req.headers_mut() = add_forwarding_headers(parts.headers, host, client_addr);
 
     // WebSocket upgrades need a dedicated connection, not a pooled keep-alive one.
     // After the 101 handshake the connection becomes a raw TCP tunnel.
@@ -207,6 +210,19 @@ fn forward_headers(mut headers: HeaderMap, host: &str, client_addr: SocketAddr) 
     ] {
         headers.remove(*name);
     }
+    add_forwarding_headers(headers, host, client_addr)
+}
+
+/// The `X-Forwarded-*` part on its own, for upgrade requests: those keep
+/// their `Connection` and `Upgrade` headers, but the app behind them needs to
+/// know the original scheme just the same. Rails' ActionCable, for one,
+/// compares the `Origin` against it and refuses a `wss://` handshake that
+/// looks like plain http.
+fn add_forwarding_headers(
+    mut headers: HeaderMap,
+    host: &str,
+    client_addr: SocketAddr,
+) -> HeaderMap {
     // HTTP/2 uses :authority instead of Host; upstream is always HTTP/1.1
     // and nginx requires Host for server_name matching — inject original domain.
     if !headers.contains_key(hyper::header::HOST)
@@ -236,4 +252,58 @@ fn forward_headers(mut headers: HeaderMap, host: &str, client_addr: SocketAddr) 
         headers.insert("x-forwarded-host", val);
     }
     headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, hyper::header::HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    fn client() -> SocketAddr {
+        "127.0.0.1:50000".parse().unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_request_keeps_its_upgrade_headers_and_gains_the_forwarding_ones() {
+        let request = headers(&[
+            ("host", "shop.test"),
+            ("connection", "Upgrade"),
+            ("upgrade", "websocket"),
+            ("origin", "https://shop.test"),
+            ("x-forwarded-proto", "http"),
+        ]);
+
+        let forwarded = add_forwarding_headers(request, "shop.test", client());
+
+        assert_eq!(forwarded["connection"], "Upgrade");
+        assert_eq!(forwarded["upgrade"], "websocket");
+        assert_eq!(forwarded["x-forwarded-proto"], "https");
+        assert_eq!(forwarded["x-forwarded-host"], "shop.test");
+        assert_eq!(forwarded["x-forwarded-for"], "127.0.0.1");
+        assert_eq!(forwarded["x-real-ip"], "127.0.0.1");
+    }
+
+    #[test]
+    fn an_ordinary_request_loses_its_hop_by_hop_headers() {
+        let request = headers(&[
+            ("host", "shop.test"),
+            ("connection", "keep-alive"),
+            ("te", "trailers"),
+            ("x-forwarded-for", "10.0.0.7"),
+        ]);
+
+        let forwarded = forward_headers(request, "shop.test", client());
+
+        assert!(!forwarded.contains_key("connection"));
+        assert!(!forwarded.contains_key("te"));
+        assert_eq!(forwarded["x-forwarded-for"], "10.0.0.7, 127.0.0.1");
+        assert_eq!(forwarded["x-forwarded-proto"], "https");
+    }
 }

@@ -13,7 +13,11 @@ pub mod server;
 /// Ongoing sync
 /// ------------
 /// `sync_resolver_files` writes one /etc/resolver/<tld> per TLD in config
-/// and removes stale files from previous configs.
+/// and removes the files of TLDs the previous config had and this one dropped.
+///
+/// /etc/resolver/ is shared with other tools (a dnsmasq setup, Consul, a
+/// container runtime's own domain). dip touches only the files of TLDs its
+/// own config names, now or before: never by what a file happens to contain.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -28,9 +32,14 @@ const RESOLVER_DIR: &str = "/etc/resolver";
 /// Called once at `dip proxy init`.
 /// Creates /etc/resolver/ if missing, chowns it to the current user,
 /// then writes resolver files for all configured TLDs.
-pub fn setup_once(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> {
+pub fn setup_once(
+    tlds: &[String],
+    previous_tlds: &[String],
+    dns_port: u16,
+    out: &Output,
+) -> Result<()> {
     if cfg!(target_os = "macos") {
-        setup_once_macos(tlds, dns_port, out)
+        setup_once_macos(tlds, previous_tlds, dns_port, out)
     } else if cfg!(target_os = "linux") {
         setup_linux(tlds, dns_port, out)
     } else {
@@ -40,8 +49,9 @@ pub fn setup_once(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> {
 }
 
 /// Called whenever TLDs or DNS port change.
-/// Writes new resolver files and removes stale ones (no sudo needed after init on macOS).
-pub fn sync_resolver_files(tlds: &[String], dns_port: u16, out: &Output) {
+/// Writes new resolver files and removes those of the TLDs in `previous_tlds`
+/// that are no longer configured (no sudo needed after init on macOS).
+pub fn sync_resolver_files(tlds: &[String], previous_tlds: &[String], dns_port: u16, out: &Output) {
     if cfg!(target_os = "macos") {
         // Write/update one file per TLD
         for tld in tlds {
@@ -54,7 +64,7 @@ pub fn sync_resolver_files(tlds: &[String], dns_port: u16, out: &Output) {
                 }
             }
         }
-        remove_stale_resolvers(tlds, out);
+        remove_stale_resolvers(tlds, previous_tlds, out);
     } else if cfg!(target_os = "linux") && std::path::Path::new("/run/systemd/resolve").exists() {
         let mut changed = false;
         for tld in tlds {
@@ -73,7 +83,12 @@ pub fn sync_resolver_files(tlds: &[String], dns_port: u16, out: &Output) {
 
 // ─── macOS ────────────────────────────────────────────────────────────────────
 
-fn setup_once_macos(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> {
+fn setup_once_macos(
+    tlds: &[String],
+    previous_tlds: &[String],
+    dns_port: u16,
+    out: &Output,
+) -> Result<()> {
     // 1. Create /etc/resolver/ if it doesn't exist
     if !std::path::Path::new(RESOLVER_DIR).exists() {
         out.info("Creating /etc/resolver/ — requires sudo (one-time)...");
@@ -87,14 +102,17 @@ fn setup_once_macos(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> 
         }
     }
 
-    // 2. Take ownership of /etc/resolver/ (dir + existing files) so future
-    //    writes don't need sudo. We always run chown -R to catch files that
-    //    were created by a previous root-owned dip run.
-    if !we_own_resolver_dir() || has_root_owned_files() {
+    // 2. Take ownership of /etc/resolver/ and of dip's own files in it, so
+    //    future writes don't need sudo. Its own files, because a previous run
+    //    as root may have left them root-owned. Not `chown -R`: the other
+    //    files in there belong to other tools.
+    let root_owned = root_owned_resolver_files(tlds.iter().chain(previous_tlds));
+    if !we_own_resolver_dir() || !root_owned.is_empty() {
         out.info("Taking ownership of /etc/resolver/ — requires sudo (one-time)...");
         let user = current_user();
         let ok = Command::new("sudo")
-            .args(["chown", "-R", &user, RESOLVER_DIR])
+            .args(["chown", &user, RESOLVER_DIR])
+            .args(&root_owned)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -102,7 +120,8 @@ fn setup_once_macos(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> 
             out.success("You now own /etc/resolver/ — future DNS changes need no sudo");
         } else {
             out.warning(&format!(
-                "Could not chown {RESOLVER_DIR} — run manually:\n  sudo chown -R {user} {RESOLVER_DIR}"
+                "Could not chown {RESOLVER_DIR} — run manually:\n  sudo chown {user} {RESOLVER_DIR} {}",
+                root_owned.join(" ")
             ));
         }
     } else {
@@ -110,7 +129,7 @@ fn setup_once_macos(tlds: &[String], dns_port: u16, out: &Output) -> Result<()> 
     }
 
     // 3. Write resolver files for all configured TLDs
-    sync_resolver_files(tlds, dns_port, out);
+    sync_resolver_files(tlds, previous_tlds, dns_port, out);
 
     Ok(())
 }
@@ -216,21 +235,25 @@ fn we_own_resolver_dir() -> bool {
     false
 }
 
-/// Returns true if any file inside /etc/resolver/ is owned by root (uid 0).
-/// Used to detect when a previous dip run wrote files as root.
-fn has_root_owned_files() -> bool {
+/// The resolver files of the given TLDs that are owned by root (uid 0):
+/// left behind by a dip that was run as root, and not writable until chowned.
+fn root_owned_resolver_files<'a>(tlds: impl Iterator<Item = &'a String>) -> Vec<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Ok(entries) = std::fs::read_dir(RESOLVER_DIR) else {
-            return false;
-        };
-        entries
-            .flatten()
-            .any(|e| e.metadata().map(|m| m.uid() == 0).unwrap_or(false))
+        let mut paths: Vec<String> = tlds
+            .map(|tld| format!("{RESOLVER_DIR}/{tld}"))
+            .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.uid() == 0))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
     }
     #[cfg(not(unix))]
-    false
+    {
+        let _ = tlds;
+        Vec::new()
+    }
 }
 
 fn current_user() -> String {
@@ -274,36 +297,48 @@ fn remove_stale_systemd_confs(active_tlds: &[String], out: &Output, changed: &mu
     }
 }
 
-/// Remove /etc/resolver/<tld> files that dip created but are no longer configured.
-/// Only removes files whose content matches the dip resolver format.
-fn remove_stale_resolvers(active_tlds: &[String], out: &Output) {
-    let Ok(entries) = std::fs::read_dir(RESOLVER_DIR) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+/// Remove the /etc/resolver/<tld> files of TLDs that were configured before
+/// and are not any more.
+///
+/// A file is dip's because dip's config named its TLD, not because of what is
+/// in it: `nameserver 127.0.0.1` is what any local resolver's file says, and
+/// matching on that deleted dnsmasq's and Consul's along with dip's own. The
+/// content is still checked, in case the file was replaced by hand since.
+fn remove_stale_resolvers(active_tlds: &[String], previous_tlds: &[String], out: &Output) {
+    for tld in dropped_tlds(active_tlds, previous_tlds) {
+        let path = format!("{RESOLVER_DIR}/{tld}");
+        let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-
-        // Only touch files that look like they were written by dip
-        // (contain "nameserver 127.0.0.1")
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        if !content.contains("nameserver 127.0.0.1") {
+        if !is_dip_resolver_file(&content) {
             continue;
         }
-
-        // If this TLD is still active, skip it
-        if active_tlds.iter().any(|t| t == name) {
-            continue;
-        }
-
-        // Stale file — remove it
         if std::fs::remove_file(&path).is_ok() {
-            out.info(&format!("Removed stale /etc/resolver/{name}"));
+            out.info(&format!("Removed stale /etc/resolver/{tld}"));
         }
     }
+}
+
+/// The TLDs in `previous` that `active` no longer has.
+fn dropped_tlds<'a>(active: &[String], previous: &'a [String]) -> Vec<&'a str> {
+    previous
+        .iter()
+        .filter(|tld| !active.contains(tld))
+        // A TLD is one label; anything else is not a file name dip wrote.
+        .filter(|tld| !tld.is_empty() && !tld.contains(['/', '.']))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether a resolver file has exactly the shape [`resolver_content`] writes.
+fn is_dip_resolver_file(content: &str) -> bool {
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.next() == Some("nameserver 127.0.0.1")
+        && lines
+            .next()
+            .and_then(|line| line.strip_prefix("port "))
+            .is_some_and(|port| port.parse::<u16>().is_ok())
+        && lines.next().is_none()
 }
 
 /// Write `content` to `path` using `sudo tee`.
@@ -324,4 +359,43 @@ fn sudo_write(path: &str, content: &str) -> bool {
     }
 
     child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tlds(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn only_tlds_dip_had_configured_are_dropped() {
+        assert_eq!(
+            dropped_tlds(&tlds(&["test"]), &tlds(&["test", "dev"])),
+            ["dev"]
+        );
+        assert!(dropped_tlds(&tlds(&["test"]), &tlds(&["test"])).is_empty());
+        // Nothing was configured before: nothing in /etc/resolver is dip's.
+        assert!(dropped_tlds(&tlds(&["test"]), &[]).is_empty());
+        // Never a path out of the directory.
+        assert!(dropped_tlds(&[], &tlds(&["../hosts", "a/b", "", "co.uk"])).is_empty());
+    }
+
+    #[test]
+    fn a_resolver_file_is_dips_only_in_dips_exact_shape() {
+        assert!(is_dip_resolver_file(&resolver_content(5354)));
+        assert!(is_dip_resolver_file("nameserver 127.0.0.1\nport 53\n"));
+
+        // dnsmasq, Consul, a container runtime: local resolvers of their own.
+        assert!(!is_dip_resolver_file("nameserver 127.0.0.1\n"));
+        assert!(!is_dip_resolver_file(
+            "nameserver 127.0.0.1\nport 8600\nsearch_order 1\n"
+        ));
+        assert!(!is_dip_resolver_file(
+            "domain consul\nnameserver 127.0.0.1\nport 8600\n"
+        ));
+        assert!(!is_dip_resolver_file("nameserver 192.168.127.2\n"));
+        assert!(!is_dip_resolver_file(""));
+    }
 }

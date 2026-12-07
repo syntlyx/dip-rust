@@ -15,9 +15,11 @@
 /// Stderr is always forwarded to the terminal.
 /// A non-zero exit code aborts the dip command.
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -97,41 +99,123 @@ fn run_hook(
     show_stdout: bool,
 ) -> Result<HashMap<String, String>> {
     crate::utils::log_verbose(verbose, &format!("Hook: {}", path.display()));
+    run_hook_with_env(path, project.get_env(), show_stdout)
+}
 
+/// How long a hook's output is still read after the hook itself has exited.
+const STDOUT_GRACE: Duration = Duration::from_millis(500);
+
+fn run_hook_with_env(
+    path: &Path,
+    env: HashMap<String, String>,
+    show_stdout: bool,
+) -> Result<HashMap<String, String>> {
     ensure_executable(path)?;
 
     let mut child = Command::new(path)
-        .envs(project.get_env())
+        .envs(env)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to run hook {}: {e}", path.display()))?;
 
-    let mut captured = String::new();
+    // Read on a thread of its own. The hook is over when it exits, not when
+    // its stdout closes: a hook that leaves something running behind it (an
+    // ssh tunnel, a file watcher, `some-daemon &`) hands that process the
+    // pipe too, and waiting here for end-of-file meant waiting for *it* —
+    // `dip start` never came back.
+    let captured = Arc::new(Mutex::new(String::new()));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines() {
-            let line = match line {
-                Ok(line) => line,
-                Err(e) => {
-                    eprintln!("dip: warning: failed to read hook stdout: {e}");
-                    break;
+        let captured = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let mut terminal = std::io::stdout();
+            for line in crate::utils::lossy_lines(stdout) {
+                if show_stdout {
+                    let _ = writeln!(terminal, "  {line}");
                 }
-            };
-            if show_stdout {
-                println!("  {line}");
+                let mut captured = captured.lock().unwrap_or_else(|e| e.into_inner());
+                captured.push_str(&line);
+                captured.push('\n');
             }
-            captured.push_str(&line);
-            captured.push('\n');
-        }
+            let _ = done_tx.send(());
+        });
+    } else {
+        drop(done_tx);
     }
 
     let status = child
         .wait()
         .map_err(|e| anyhow::anyhow!("Hook wait failed: {e}"))?;
 
+    // Normally the pipe closes with the hook and this returns at once.
+    let _ = done_rx.recv_timeout(STDOUT_GRACE);
+
     if !status.success() {
         anyhow::bail!("Hook '{}' exited with status {}", path.display(), status);
     }
 
+    let captured = captured.lock().unwrap_or_else(|e| e.into_inner());
     Ok(env::parse_env_str(&captured))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn hook(dir: &Path, body: &str) -> std::path::PathBuf {
+        let path = dir.join("pre-start");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        path
+    }
+
+    #[test]
+    fn exported_variables_are_read_from_the_hooks_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hook(dir.path(), "echo TOKEN=abc\necho 'export REGION=eu'");
+
+        let env = run_hook_with_env(&path, HashMap::new(), false).unwrap();
+
+        assert_eq!(env["TOKEN"], "abc");
+        assert_eq!(env["REGION"], "eu");
+    }
+
+    #[test]
+    fn a_hook_that_leaves_a_process_behind_still_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        // The background sleep inherits the hook's stdout and keeps it open.
+        let path = hook(dir.path(), "sleep 20 &\necho TOKEN=abc");
+
+        let started = Instant::now();
+        let env = run_hook_with_env(&path, HashMap::new(), false).unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited for the background process: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(env["TOKEN"], "abc");
+    }
+
+    #[test]
+    fn output_that_is_not_utf8_does_not_cut_the_hook_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hook(dir.path(), "printf 'caf\\351\\n'\necho TOKEN=abc");
+
+        let env = run_hook_with_env(&path, HashMap::new(), false).unwrap();
+
+        assert_eq!(env["TOKEN"], "abc");
+    }
+
+    #[test]
+    fn a_failing_hook_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hook(dir.path(), "echo TOKEN=abc\nexit 3");
+
+        let error = run_hook_with_env(&path, HashMap::new(), false).unwrap_err();
+
+        assert!(error.to_string().contains("exited with status"), "{error}");
+    }
 }

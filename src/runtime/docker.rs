@@ -1,4 +1,3 @@
-use std::io::BufRead;
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -76,20 +75,14 @@ impl ContainerRuntime for DockerRuntime {
         let pb_out = pb.clone();
         let nc = ctx.no_color;
         let stdout_thread = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
+            for line in crate::utils::lossy_lines(stdout) {
                 pb_out.println(colorize_compose_line(&line, nc));
             }
         });
 
         let pb_err = pb.clone();
         let stderr_thread = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
-            {
+            for line in crate::utils::lossy_lines(stderr) {
                 if !is_env_warning(&line) {
                     pb_err.println(colorize_compose_line(&line, nc));
                 }
@@ -125,13 +118,13 @@ impl ContainerRuntime for DockerRuntime {
                 return Ok(code);
             }
             ExecRoute::Cli(direct) => direct,
-            ExecRoute::Compose => {
+            ExecRoute::Compose { no_tty } => {
                 let mut cmd_args = vec![
                     "compose".to_string(),
                     "-f".to_string(),
                     ctx.project.compose_file.to_string_lossy().into_owned(),
                 ];
-                cmd_args.extend(args.iter().map(|a| (*a).to_string()));
+                cmd_args.extend(compose_exec_args(args, no_tty));
                 cmd_args
             }
         };
@@ -153,9 +146,9 @@ impl ContainerRuntime for DockerRuntime {
         &self,
         ctx: &BackendCtx,
         args: &[&str],
-        keywords: &[&str],
+        filter: &crate::utils::log_filter::LogFilter,
     ) -> Result<()> {
-        use std::io::BufRead;
+        use std::io::Write;
 
         let compose_file = ctx.project.compose_file.to_string_lossy().into_owned();
         let mut cmd_args = vec!["compose", "-f", compose_file.as_str()];
@@ -163,11 +156,12 @@ impl ContainerRuntime for DockerRuntime {
 
         log_cmd(ctx.verbose, &cmd_args);
 
+        // stderr is left alone: it is where Compose says why it failed ("no
+        // such service"), and the unfiltered `dip logs` shows it too.
         let mut child = Command::new("docker")
             .args(&cmd_args)
             .envs(ctx.project.get_env())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()?;
 
         let stdout = child
@@ -176,15 +170,24 @@ impl ContainerRuntime for DockerRuntime {
             .ok_or_else(|| anyhow::anyhow!("stdout not captured"))?;
         let nc = ctx.no_color;
 
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let lower = line.to_lowercase();
-            if keywords.iter().any(|kw| lower.contains(kw)) {
-                println!("{}", colorize_compose_line(&line, nc));
+        let mut out = std::io::stdout().lock();
+        for line in crate::utils::lossy_lines(stdout) {
+            if !filter.matches(&line) {
+                continue;
+            }
+            if let Err(e) = writeln!(out, "{}", colorize_compose_line(&line, nc)) {
+                // `dip logs --errors | head`: the reader has what it wanted.
+                // End like any filter in a pipeline does, quietly, instead of
+                // with the panic `println!` turns a closed pipe into.
+                let _ = child.kill();
+                let _ = child.wait();
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    std::process::exit(super::docker_exec::EXIT_SIGPIPE);
+                }
+                return Err(e.into());
             }
         }
+        drop(out);
 
         let status = child.wait()?;
         let code = exit_code(&status);
@@ -345,8 +348,10 @@ enum ExecRoute {
     Api(Result<i32>),
     /// `docker exec` argv, addressing the container by ID.
     Cli(Vec<String>),
-    /// Hand it back to the compose plugin unchanged.
-    Compose,
+    /// Hand it back to the compose plugin. `no_tty` is set when the
+    /// invocation is known not to ask for a terminal: Compose has to be told
+    /// so, see [`compose_exec_args`].
+    Compose { no_tty: bool },
 }
 
 /// Route a `compose exec` invocation down the cheapest path that is still
@@ -379,15 +384,16 @@ enum ExecRoute {
 /// given, and any `-t` sends the exec to tier 2.
 fn route_exec(ctx: &BackendCtx, args: &[&str]) -> ExecRoute {
     let Some(plan) = ExecPlan::parse(args) else {
-        return ExecRoute::Compose;
+        return ExecRoute::Compose { no_tty: false };
     };
+    let compose = ExecRoute::Compose { no_tty: !plan.tty };
 
     // Resolved once and reused: finding the endpoint reads the docker config
     // and scans the context metadata, and both the container lookup and the
     // exec itself need it.
     let Some(endpoint) = super::docker_api::find_endpoint() else {
         log_verbose(ctx.verbose, "  no reachable docker endpoint; using compose");
-        return ExecRoute::Compose;
+        return compose;
     };
 
     let id = match super::docker_api::container_id_at(
@@ -401,7 +407,7 @@ fn route_exec(ctx: &BackendCtx, args: &[&str]) -> ExecRoute {
                 ctx.verbose,
                 &format!("  exec via socket unavailable ({e}); using compose"),
             );
-            return ExecRoute::Compose;
+            return compose;
         }
     };
 
@@ -423,6 +429,23 @@ fn route_exec(ctx: &BackendCtx, args: &[&str]) -> ExecRoute {
 
     log_verbose(ctx.verbose, "  exec addressed container directly");
     ExecRoute::Cli(plan.to_cli_args(&id))
+}
+
+/// The arguments for `docker compose`, for an exec dip could not route itself.
+///
+/// dip's arguments mean "no terminal" by leaving `-t` out, as `docker exec`
+/// reads them. `compose exec` reads the absence the other way: it allocates
+/// one unless told `-T`, and then fails with "the input device is not a TTY"
+/// as soon as stdin is a pipe — `echo "select 1" | dip exec db psql`.
+fn compose_exec_args(args: &[&str], no_tty: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 1);
+    for (index, arg) in args.iter().enumerate() {
+        out.push((*arg).to_string());
+        if no_tty && index == 0 && *arg == "exec" {
+            out.push("-T".to_string());
+        }
+    }
+    out
 }
 
 /// A `compose exec` invocation, parsed into what it actually asks for.
@@ -534,8 +557,23 @@ fn log_cmd<S: AsRef<str>>(verbose: bool, args: &[S]) {
     if !verbose {
         return;
     }
-    let joined = args.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" ");
-    log_verbose(verbose, &format!("  docker {joined}"));
+    log_verbose(verbose, &format!("  docker {}", redact_env_values(args)));
+}
+
+/// The command line as it is shown with `-v`, without the values of `-e
+/// KEY=VALUE` arguments: `dip db console` passes the database password that
+/// way, and a verbose log is something people paste into bug reports.
+fn redact_env_values<S: AsRef<str>>(args: &[S]) -> String {
+    let mut shown = Vec::with_capacity(args.len());
+    let mut after_env_flag = false;
+    for arg in args.iter().map(AsRef::as_ref) {
+        match arg.split_once('=') {
+            Some((key, _)) if after_env_flag => shown.push(format!("{key}=***")),
+            _ => shown.push(arg.to_string()),
+        }
+        after_env_flag = arg == "-e" || arg == "--env";
+    }
+    shown.join(" ")
 }
 
 fn is_env_warning(line: &str) -> bool {
@@ -602,19 +640,42 @@ fn docker_db_services(ctx: &BackendCtx) -> Result<Vec<DbService>> {
     Ok(services)
 }
 
-fn db_service_from_parts(
+/// Turn a container labelled `dip.db` into a usable DB service.
+///
+/// `None` means the label is there but the container's environment does not
+/// say how to connect; the reason is printed, because the caller's "no dip.db
+/// labels found" would otherwise send the user looking for a label that is
+/// in place.
+pub(super) fn db_service_from_parts(
     service_name: String,
     container_id: String,
     db_type: &str,
     env: &std::collections::HashMap<String, String>,
 ) -> Option<DbService> {
+    let first_set = |names: &[&str]| -> Option<String> {
+        names
+            .iter()
+            .find_map(|name| env.get(*name).filter(|value| !value.is_empty()).cloned())
+    };
+    let unusable = |why: &str| -> Option<DbService> {
+        eprintln!(
+            "dip: warning: service '{service_name}' has a dip.db label but cannot be used: {why}"
+        );
+        None
+    };
+
     match db_type {
-        "mysql" => {
-            let db_name = env.get("MYSQL_DATABASE").cloned().unwrap_or_default();
-            let password = env.get("MYSQL_ROOT_PASSWORD").cloned().unwrap_or_default();
-            if db_name.is_empty() || password.is_empty() {
-                return None;
-            }
+        // MariaDB is a MySQL as far as dip is concerned: the same backend,
+        // which finds MariaDB's own client names where the MySQL ones are gone.
+        "mysql" | "mariadb" => {
+            // The MariaDB image names the same settings MARIADB_*.
+            let Some(db_name) = first_set(&["MYSQL_DATABASE", "MARIADB_DATABASE"]) else {
+                return unusable("MYSQL_DATABASE is not set in its environment");
+            };
+            let Some(password) = first_set(&["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"])
+            else {
+                return unusable("MYSQL_ROOT_PASSWORD is not set in its environment");
+            };
             Some(DbService {
                 service_name,
                 container_id,
@@ -627,24 +688,13 @@ fn db_service_from_parts(
             })
         }
         "postgres" => {
-            let db_name = env
-                .get("POSTGRES_DB")
-                .or_else(|| env.get("PGDATABASE"))
-                .cloned()
-                .unwrap_or_default();
-            let password = env
-                .get("POSTGRES_PASSWORD")
-                .or_else(|| env.get("PGPASSWORD"))
-                .cloned()
-                .unwrap_or_default();
-            if db_name.is_empty() || password.is_empty() {
-                return None;
-            }
-            let user = env
-                .get("POSTGRES_USER")
-                .or_else(|| env.get("PGUSER"))
-                .cloned()
-                .unwrap_or_else(|| "postgres".to_string());
+            // The image's own defaults: the user is `postgres`, and the
+            // database is named after the user. Only the password has none —
+            // and it may be missing on purpose (trust authentication), which
+            // is enough for everything dip runs inside the container.
+            let user = first_set(&["POSTGRES_USER", "PGUSER"]).unwrap_or_else(|| "postgres".into());
+            let db_name = first_set(&["POSTGRES_DB", "PGDATABASE"]).unwrap_or_else(|| user.clone());
+            let password = first_set(&["POSTGRES_PASSWORD", "PGPASSWORD"]).unwrap_or_default();
             Some(DbService {
                 service_name,
                 container_id,
@@ -656,7 +706,9 @@ fn db_service_from_parts(
                 },
             })
         }
-        _ => None,
+        other => unusable(&format!(
+            "'{other}' is not a database type dip knows (mysql, mariadb, postgres)"
+        )),
     }
 }
 
@@ -690,6 +742,17 @@ fn docker_project_containers(
         .args(&ps_args)
         .envs(ctx.project.get_env())
         .output()?;
+    // A Compose that could not even list them (a broken compose file, a
+    // daemon that is down) is not a project with no containers.
+    if !ps.status.success() {
+        let stderr = String::from_utf8_lossy(&ps.stderr);
+        let reason = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty() && !is_env_warning(line))
+            .unwrap_or("docker compose ps failed");
+        anyhow::bail!("{}", reason.trim());
+    }
 
     let ids: Vec<String> = String::from_utf8_lossy(&ps.stdout)
         .lines()
@@ -734,7 +797,10 @@ fn docker_running_count_by_project(project_name: &str) -> usize {
             "ps",
             "-q",
             "--filter",
-            &format!("label=com.docker.compose.project={project_name}"),
+            &format!(
+                "label=com.docker.compose.project={}",
+                super::docker_api::normalize_project_name(project_name)
+            ),
         ])
         .output()
     else {
@@ -953,6 +1019,109 @@ mod tests {
 
     fn words(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn db(db_type: &str, pairs: &[(&str, &str)]) -> Option<DbService> {
+        db_service_from_parts("db".to_string(), "abc123".to_string(), db_type, &env(pairs))
+    }
+
+    #[test]
+    fn a_postgres_service_needs_no_more_than_the_image_does() {
+        // The README's own example: only the password is set.
+        let service = db("postgres", &[("POSTGRES_PASSWORD", "secret")]).unwrap();
+        assert_eq!(service.config.user, "postgres");
+        assert_eq!(service.config.db_name, "postgres");
+
+        // The database is named after the user unless it has a name of its own.
+        let service = db(
+            "postgres",
+            &[("POSTGRES_USER", "app"), ("POSTGRES_PASSWORD", "x")],
+        )
+        .unwrap();
+        assert_eq!(service.config.db_name, "app");
+        let service = db(
+            "postgres",
+            &[("POSTGRES_USER", "app"), ("POSTGRES_DB", "shop")],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                service.config.db_name.as_str(),
+                service.config.password.as_str()
+            ),
+            ("shop", "")
+        );
+    }
+
+    #[test]
+    fn a_mysql_service_is_read_from_either_images_variables() {
+        let service = db(
+            "mysql",
+            &[("MYSQL_DATABASE", "shop"), ("MYSQL_ROOT_PASSWORD", "x")],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                service.config.db_name.as_str(),
+                service.config.user.as_str()
+            ),
+            ("shop", "root")
+        );
+
+        let service = db(
+            "mysql",
+            &[("MARIADB_DATABASE", "shop"), ("MARIADB_ROOT_PASSWORD", "x")],
+        )
+        .unwrap();
+        assert_eq!(service.config.db_name, "shop");
+
+        // Not enough to connect with: left out, with the reason on stderr.
+        assert!(db("mysql", &[("MYSQL_ROOT_PASSWORD", "x")]).is_none());
+        assert!(db("mysql", &[("MYSQL_DATABASE", "shop")]).is_none());
+        assert!(db("sqlite", &[]).is_none());
+    }
+
+    #[test]
+    fn compose_is_told_when_an_exec_wants_no_terminal() {
+        assert_eq!(
+            compose_exec_args(&["exec", "-i", "db", "psql"], true),
+            ["exec", "-T", "-i", "db", "psql"]
+        );
+        // With a terminal asked for, or anything that is not an exec: as is.
+        assert_eq!(
+            compose_exec_args(&["exec", "-it", "app", "bash"], false),
+            ["exec", "-it", "app", "bash"]
+        );
+        assert_eq!(compose_exec_args(&["logs", "exec"], true), ["logs", "exec"]);
+    }
+
+    #[test]
+    fn verbose_output_does_not_show_what_is_passed_with_e() {
+        let shown = redact_env_values(&[
+            "exec",
+            "-e",
+            "MYSQL_PWD=s3cr=et",
+            "-it",
+            "db",
+            "mysql",
+            "--default-character-set=utf8",
+        ]);
+        assert_eq!(
+            shown,
+            "exec -e MYSQL_PWD=*** -it db mysql --default-character-set=utf8"
+        );
+        // Passed by name: nothing to hide.
+        assert_eq!(
+            redact_env_values(&["exec", "-e", "MYSQL_PWD", "db"]),
+            "exec -e MYSQL_PWD db"
+        );
     }
 
     #[test]

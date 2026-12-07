@@ -133,9 +133,13 @@ pub trait ContainerRuntime: Send + Sync {
     /// Run a compose command with full stdio passthrough (interactive / logs).
     fn compose_stream(&self, ctx: &BackendCtx, args: &[&str], passthrough: bool) -> Result<i32>;
 
-    /// Stream compose output, printing only lines that match any of `keywords` (case-insensitive).
-    fn compose_stream_grep(&self, ctx: &BackendCtx, args: &[&str], keywords: &[&str])
-    -> Result<()>;
+    /// Stream compose output, printing only the lines `filter` lets through.
+    fn compose_stream_grep(
+        &self,
+        ctx: &BackendCtx,
+        args: &[&str],
+        filter: &crate::utils::log_filter::LogFilter,
+    ) -> Result<()>;
 
     /// Run a compose command and capture stdout as a String.
     fn compose_capture(&self, ctx: &BackendCtx, args: &[&str]) -> Result<String>;
@@ -232,9 +236,12 @@ impl Runtime {
         self.backend.compose_stream(&self.ctx(), args, passthrough)
     }
 
-    pub fn compose_stream_grep(&self, args: &[&str], keywords: &[&str]) -> Result<()> {
-        self.backend
-            .compose_stream_grep(&self.ctx(), args, keywords)
+    pub fn compose_stream_grep(
+        &self,
+        args: &[&str],
+        filter: &crate::utils::log_filter::LogFilter,
+    ) -> Result<()> {
+        self.backend.compose_stream_grep(&self.ctx(), args, filter)
     }
 
     pub fn compose_capture(&self, args: &[&str]) -> Result<String> {
@@ -317,7 +324,15 @@ pub fn container_exec_command(
     }
     for (key, value) in env_pairs {
         cmd.arg("-e");
-        cmd.arg(format!("{key}={value}"));
+        if runtime == "apple" {
+            cmd.arg(format!("{key}={value}"));
+        } else {
+            // By name only: docker takes the value from its own environment.
+            // These are database passwords, and an argument list is readable
+            // by every user of the machine (`ps`), an environment is not.
+            cmd.arg(key);
+            cmd.env(key, value);
+        }
     }
     cmd.arg(container_id);
     cmd.args(command_args);

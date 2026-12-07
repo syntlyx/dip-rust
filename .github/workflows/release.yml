@@ -84,6 +84,15 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # One list for all binaries, in `sha256sum` format: `dip update` checks
+      # its download against it and refuses a release without it, and
+      # `sha256sum -c SHA256SUMS` checks a download by hand.
+      - name: Checksums
+        working-directory: artifacts
+        run: |
+          sha256sum dip-* > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -91,4 +100,6 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
-          files: artifacts/dip-*
+          files: |
+            artifacts/dip-*
+            artifacts/SHA256SUMS

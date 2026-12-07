@@ -30,9 +30,12 @@ pub fn run_shell(service: &str, shell_type: &str, verbose: bool, no_color: bool)
 /// Whether `binary` is runnable inside the service's container.
 fn has_binary(ctx: &Ctx, service: &str, binary: &str) -> Result<bool> {
     let probe = format!("command -v {binary} >/dev/null 2>&1");
+    // Without `-i`: the probe reads nothing, and attaching stdin would leave
+    // a reader parked on the terminal that then competes for the first
+    // keystrokes with the `sh` this probe is here to fall back to.
     let code = ctx
         .rt
-        .compose_stream(&["exec", "-i", service, "sh", "-c", &probe], true)?;
+        .compose_stream(&["exec", service, "sh", "-c", &probe], true)?;
     Ok(code == 0)
 }
 

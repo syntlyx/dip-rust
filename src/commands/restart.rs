@@ -26,8 +26,10 @@ pub fn run(service: Option<String>, verbose: bool, no_color: bool) -> Result<()>
 
     if svc.is_none() {
         hooks::run_post_stop(&ctx.rt.project, verbose, no_color);
-        hooks::apply_pre_start(&mut ctx.rt.project, &ctx.out, verbose, no_color)?;
     }
+    // Also for a single service: `up` recreates it from this environment, and
+    // without the hook's exports those variables would come out blank.
+    hooks::apply_pre_start(&mut ctx.rt.project, &ctx.out, verbose, no_color)?;
 
     // Start
     let up_args: Vec<&str> = match svc {

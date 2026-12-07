@@ -28,8 +28,12 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize a new dip project in the current directory
     Init {
-        /// Project template: nestjs, nextjs, node, node-multi, laravel (shared base is always applied)
-        #[arg(long, short = 't')]
+        /// Project template, applied on top of the shared base (prompted for if omitted)
+        #[arg(
+            long,
+            short = 't',
+            value_parser = clap::builder::PossibleValuesParser::new(crate::templates::names())
+        )]
         template: Option<String>,
     },
 
@@ -234,11 +238,19 @@ pub enum Commands {
     // ── Custom scripts ─────────────────────────────────────────────────────
     /// Run a script from .dip/commands/ (no args = list all scripts)
     Run {
-        /// Script name (file in .dip/commands/)
-        script: Option<String>,
-        /// Arguments passed to the script
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        /// Script name (file in .dip/commands/), then the arguments passed to it
+        //
+        // One positional on purpose. With the script in a field of its own,
+        // clap still parsed the first argument after it as an option of dip,
+        // so `dip run composer --help` printed dip's help and `-v` never
+        // reached the script. Everything from the script name on is the
+        // script's.
+        #[arg(
+            value_name = "SCRIPT [ARGS]",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        script_and_args: Vec<String>,
     },
     /// Refresh scaffolded scripts in .dip/commands/ from the embedded templates
     ///
@@ -246,7 +258,8 @@ pub enum Commands {
     /// are saved under .dip/commands.bak/). Custom scripts are never touched.
     #[allow(clippy::enum_variant_names)]
     UpdateCommands {
-        /// Template to update from (auto-detected if omitted)
+        /// Template to update from, or "none" for the shared scripts only
+        /// (read from .dip/.template, or detected, if omitted)
         template: Option<String>,
         /// Show what would change without writing anything
         #[arg(long)]

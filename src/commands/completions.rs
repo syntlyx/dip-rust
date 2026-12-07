@@ -60,20 +60,35 @@ pub fn run(shell: Shell) -> Result<()> {
 // ─── shell hook source ────────────────────────────────────────────────────────
 
 fn shell_hook(shell: Shell, completion_path: &str) -> String {
+    // What the three hooks have in common:
+    //
+    // - A script becomes an alias only if its file name is a plain word. The
+    //   name ends up in shell code, and a file called `x; rm -rf ~` in a
+    //   cloned repository must not.
+    // - Shell builtins and reserved words are never shadowed: `test` is a
+    //   script several templates ship, and an alias for it would also be
+    //   expanded inside every function the shell defines afterwards.
+    // - An alias of the user's own that a script's alias replaces is put back
+    //   on leaving the project.
     match shell {
         Shell::Zsh => format!(
             r#"
 # dip: create aliases for .dip/commands/ so `migrate` → `dip run migrate`
 # Works from any subdirectory — uses `dip root` to find the project root.
 autoload -U add-zsh-hook
-typeset -ga _dip_active_aliases
+typeset -ga _dip_active_aliases _dip_saved_aliases
 
 _dip_activate() {{
-  # Remove aliases registered for the previous project
+  # Remove aliases registered for the previous project, restore the user's own
+  local _dip_cmd _dip_def
   for _dip_cmd in "${{_dip_active_aliases[@]}}"; do
-    unalias "$_dip_cmd" 2>/dev/null
+    unalias -- "$_dip_cmd" 2>/dev/null
+  done
+  for _dip_def in "${{_dip_saved_aliases[@]}}"; do
+    eval "$_dip_def"
   done
   _dip_active_aliases=()
+  _dip_saved_aliases=()
 
   # dip root exits 1 if not in a dip project — suppress error output
   local root
@@ -82,10 +97,16 @@ _dip_activate() {{
   local cmds_dir="$root/.dip/commands"
   [[ -d "$cmds_dir" ]] || return
 
-  for f in "$cmds_dir"/*; do
+  local f name
+  for f in "$cmds_dir"/*(N); do
     [[ -f "$f" ]] || continue
-    local name="${{f:t}}"
-    alias "${{name}}=dip run ${{name}}"
+    name="${{f:t}}"
+    [[ "$name" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]] || continue
+    case "$(whence -w -- "$name" 2>/dev/null)" in
+      *": builtin"|*": reserved") continue ;;
+      *": alias") _dip_saved_aliases+=("$(alias -L -- "$name")") ;;
+    esac
+    alias -- "${{name}}=dip run ${{name}}"
     _dip_active_aliases+=("$name")
   done
 }}
@@ -98,12 +119,18 @@ _dip_activate  # run for the current directory right away
             r#"
 # dip: create aliases for .dip/commands/ so `migrate` → `dip run migrate`
 _dip_active_aliases=()
+_dip_saved_aliases=()
 
 _dip_activate() {{
+  local _dip_cmd _dip_def
   for _dip_cmd in "${{_dip_active_aliases[@]}}"; do
     unalias "$_dip_cmd" 2>/dev/null
   done
+  for _dip_def in "${{_dip_saved_aliases[@]}}"; do
+    eval "$_dip_def"
+  done
   _dip_active_aliases=()
+  _dip_saved_aliases=()
 
   local root
   root=$(dip root 2>/dev/null) || return
@@ -111,9 +138,15 @@ _dip_activate() {{
   local cmds_dir="$root/.dip/commands"
   [[ -d "$cmds_dir" ]] || return
 
+  local f name
   for f in "$cmds_dir"/*; do
     [[ -f "$f" ]] || continue
-    local name="${{f##*/}}"
+    name="${{f##*/}}"
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+    case "$(type -t "$name" 2>/dev/null)" in
+      builtin|keyword) continue ;;
+      alias) _dip_saved_aliases+=("$(alias "$name")") ;;
+    esac
     alias "${{name}}=dip run ${{name}}"
     _dip_active_aliases+=("$name")
   done
@@ -141,6 +174,9 @@ function _dip_activate --on-variable PWD
   for f in $cmds_dir/*
     test -f $f or continue
     set -l name (basename $f)
+    # The name goes through eval below: plain words only.
+    string match -rq '^[A-Za-z0-9][A-Za-z0-9._-]*$' -- $name or continue
+    builtin -q $name; and continue
     eval "function $name; dip run $name \$argv; end"
     set -ga _dip_active_aliases $name
   end
@@ -199,4 +235,115 @@ fn prompt_yes(question: &str) -> bool {
         return false;
     }
     matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Source the hook in a real `shell` with a stand-in `dip`, once inside a
+    /// project and once after leaving it, and return the aliases seen each
+    /// time. `None` when the shell is not installed.
+    fn aliases_in_and_out_of_a_project(shell: Shell, binary: &str) -> Option<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join(".dip/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        for name in [
+            "migrate",
+            "artisan",
+            "test",
+            "x=echo INJECTED;:",
+            "a b",
+            "$(touch pwned)",
+        ] {
+            std::fs::write(commands.join(name), "#!/bin/sh\n").unwrap();
+        }
+
+        let hook_file = dir.path().join("hook");
+        std::fs::write(&hook_file, shell_hook(shell, "unused")).unwrap();
+
+        let script = r#"
+dip() { [ "$1" = root ] && [ -n "$FAKE_ROOT" ] && echo "$FAKE_ROOT"; }
+# As in the interactive shell the hook is written for: without it bash does
+# not count aliases as commands, and `type` would not see the user's one.
+[ -n "$BASH_VERSION" ] && shopt -s expand_aliases
+alias artisan='php artisan'
+FAKE_ROOT="$1"
+. "$2"
+alias
+echo ---left---
+FAKE_ROOT=
+_dip_activate
+alias
+"#;
+        let output = std::process::Command::new(binary)
+            .args(["-c", script, "hook-test"])
+            .arg(dir.path())
+            .arg(&hook_file)
+            .current_dir(dir.path())
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{binary}: {stderr}\n{stdout}");
+        assert!(stderr.trim().is_empty(), "{binary} complained: {stderr}");
+        assert!(
+            !dir.path().join("pwned").exists(),
+            "{binary} ran a file name"
+        );
+        let (inside, outside) = stdout.split_once("---left---").expect(&stdout);
+        Some((inside.to_string(), outside.to_string()))
+    }
+
+    fn check_hook(shell: Shell, binary: &str) {
+        let Some((inside, outside)) = aliases_in_and_out_of_a_project(shell, binary) else {
+            eprintln!("{binary} is not installed — hook not exercised");
+            return;
+        };
+
+        // Scripts become aliases, the user's own alias of that name included.
+        assert!(inside.contains("migrate='dip run migrate'"), "{inside}");
+        assert!(inside.contains("artisan='dip run artisan'"), "{inside}");
+        // A builtin is not shadowed, and odd file names stay out of the shell.
+        assert!(!inside.contains("test="), "{inside}");
+        assert!(!inside.contains("INJECTED"), "{inside}");
+        assert!(!inside.contains("a b"), "{inside}");
+
+        // Leaving the project takes the aliases away and puts the user's back.
+        assert!(!outside.contains("dip run"), "{outside}");
+        assert!(outside.contains("artisan='php artisan'"), "{outside}");
+    }
+
+    #[test]
+    fn the_zsh_hook_aliases_scripts_and_cleans_up_after_itself() {
+        check_hook(Shell::Zsh, "zsh");
+    }
+
+    #[test]
+    fn the_bash_hook_aliases_scripts_and_cleans_up_after_itself() {
+        check_hook(Shell::Bash, "bash");
+    }
+
+    #[test]
+    fn the_zsh_hook_is_quiet_in_a_project_without_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".dip/commands")).unwrap();
+        let hook_file = dir.path().join("hook");
+        std::fs::write(&hook_file, shell_hook(Shell::Zsh, "unused")).unwrap();
+
+        let Ok(output) = std::process::Command::new("zsh")
+            .args([
+                "-c",
+                r#"dip() { echo "$FAKE_ROOT"; }; FAKE_ROOT="$1"; . "$2""#,
+                "t",
+            ])
+            .arg(dir.path())
+            .arg(&hook_file)
+            .output()
+        else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.trim().is_empty(), "{stderr}");
+    }
 }

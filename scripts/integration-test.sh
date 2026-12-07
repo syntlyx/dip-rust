@@ -67,9 +67,14 @@ case "$ERR" in *E*) ok "stderr carries the command's stderr";; *) fail "stderr c
 # dip's own progress must not land in piped data.
 PIPED=$("$DIP" exec app echo hi 2>/dev/null)
 is "dip's banner stays off stdout" "$PIPED" "hi"
+# The daemon reads the two streams separately and delivers them in whichever
+# order it gets to them — `docker exec` gives `o… e…` on one run and `e… o…` on
+# the next. What does hold is the order within each stream, and that no line
+# is lost when both land in one pipe.
 # shellcheck disable=SC2016  # $i is for the container's shell, not ours
-MERGED=$("$DIP" exec app sh -c 'for i in 1 2 3; do echo o$i; echo e$i >&2; done' 2>&1 | grep -v Running | tr '\n' ' ')
-is "merged order matches docker exec" "$MERGED" "o1 o2 o3 e1 e2 e3 "
+MERGED=$("$DIP" exec app sh -c 'for i in 1 2 3; do echo o$i; echo e$i >&2; done' 2>&1 | grep -v Running)
+is "merged, stdout keeps its order" "$(grep '^o' <<<"$MERGED" | tr '\n' ' ')" "o1 o2 o3 "
+is "merged, stderr keeps its order" "$(grep '^e' <<<"$MERGED" | tr '\n' ' ')" "e1 e2 e3 "
 
 echo "==> payload integrity"
 head -c 1000000 /dev/urandom > "$WORKDIR/in.bin"
@@ -79,7 +84,8 @@ OUT_MD5=$(python3 -c "import hashlib,sys;print(hashlib.md5(open(sys.argv[1],'rb'
 is "1 MB survives stdin -> stdout unchanged" "$OUT_MD5" "$IN"
 
 echo "==> routing"
-if "$DIP" -v exec app true 2>&1 | grep -q "ran over the docker API"; then
+ROUTE=$("$DIP" -v exec app true 2>&1)
+if grep -q "ran over the docker API" <<<"$ROUTE"; then
   ok "a piped exec takes the API path"
 else
   fail "a piped exec takes the API path" "API route" "fell back"

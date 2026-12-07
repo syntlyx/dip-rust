@@ -32,7 +32,11 @@ pub fn run(service: Option<String>, verbose: bool, no_color: bool) -> Result<()>
     }
 
     // No service: stats for all project containers
-    let filter = format!("label=com.docker.compose.project={project_name}");
+    // The label holds Compose's form of the name, not PROJECT_NAME as written.
+    let filter = format!(
+        "label=com.docker.compose.project={}",
+        crate::runtime::docker_api::normalize_project_name(&project_name)
+    );
     let ids_raw = ctx.rt.raw_capture(&["ps", "-q", "--filter", &filter])?;
     let ids: Vec<&str> = ids_raw
         .lines()

@@ -137,22 +137,18 @@ pub fn run(root: Option<PathBuf>, no_color: bool) -> Result<()> {
 
 // ─── filesystem scan ──────────────────────────────────────────────────────────
 
-/// Directories to skip entirely during traversal.
-const PRUNE: &[&str] = &[
-    // Build artifacts / package managers
-    "node_modules",
-    "vendor",
-    "target",
-    ".cargo",
-    ".rustup",
-    "go",
-    ".npm",
-    ".yarn",
-    ".pnpm-store",
-    // VCS
-    ".git",
-    ".svn",
-    // macOS system
+/// Skipped wherever they are: dependencies, never a project of anyone's.
+/// (Hidden directories — `.git`, `.cargo`, `.cache` and the rest — are skipped
+/// by their dot.)
+const PRUNE_ANYWHERE: &[&str] = &["node_modules"];
+
+/// Skipped only directly in the home directory. Most are the system's, and
+/// macOS asks the user before a program reads Desktop, Downloads, Music,
+/// Pictures or Movies — a prompt `dip ls` has no business causing. `go` there
+/// is Go's default GOPATH. Elsewhere a folder with one of these names is an
+/// ordinary folder, and `~/Projects/go/shop` used to be passed over because of
+/// its parent's name.
+const PRUNE_IN_HOME: &[&str] = &[
     "Library",
     "Applications",
     "Music",
@@ -161,23 +157,60 @@ const PRUNE: &[&str] = &[
     "Desktop",
     "Downloads",
     "Public",
-    // Hidden noise
-    ".cache",
-    ".local",
-    ".docker",
-    ".orbstack",
     "OrbStack",
+    "go",
 ];
 
 const MAX_DEPTH: usize = 7;
 
 fn scan(root: &Path) -> Vec<DipProject> {
+    scan_from(root, &home_dir())
+}
+
+fn scan_from(root: &Path, home: &Path) -> Vec<DipProject> {
     let mut found = Vec::new();
-    scan_dir(root, &mut found, 0);
+    let gopaths: Vec<PathBuf> = std::env::var_os("GOPATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let skip = Skip {
+        home,
+        gopaths: &gopaths,
+    };
+    scan_dir(root, &mut found, 0, &skip);
     found
 }
 
-fn scan_dir(dir: &Path, found: &mut Vec<DipProject>, depth: usize) {
+/// What the scan leaves out besides hidden directories.
+struct Skip<'a> {
+    home: &'a Path,
+    gopaths: &'a [PathBuf],
+}
+
+impl Skip<'_> {
+    fn skips(&self, dir: &Path, name: &str) -> bool {
+        let parent = dir.parent().unwrap_or(dir);
+        PRUNE_ANYWHERE.contains(&name)
+            || (parent == self.home && PRUNE_IN_HOME.contains(&name))
+            || self.gopaths.iter().any(|gopath| gopath == dir)
+            || is_build_output(dir, name)
+    }
+}
+
+/// `target` of a Cargo or Maven build, `vendor` of Composer, Go modules or
+/// Bundler — told apart from a directory that only shares the name by what
+/// sits next to it or inside it.
+fn is_build_output(dir: &Path, name: &str) -> bool {
+    let parent = dir.parent().unwrap_or(dir);
+    let beside = |file: &str| parent.join(file).exists();
+    match name {
+        // Cargo marks its target directory with CACHEDIR.TAG.
+        "target" => dir.join("CACHEDIR.TAG").exists() || beside("Cargo.toml") || beside("pom.xml"),
+        "vendor" => beside("composer.json") || beside("go.mod") || beside("Gemfile"),
+        _ => false,
+    }
+}
+
+fn scan_dir(dir: &Path, found: &mut Vec<DipProject>, depth: usize, skip: &Skip) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -209,24 +242,18 @@ fn scan_dir(dir: &Path, found: &mut Vec<DipProject>, depth: usize) {
 
             let name = e.file_name();
             let name = name.to_string_lossy();
-
-            // Skip hidden dirs
-            if name.starts_with('.') {
+            let path = e.path();
+            if name.starts_with('.') || skip.skips(&path, &name) {
                 return None;
             }
-            // Skip pruned dirs
-            if PRUNE.iter().any(|p| *p == name.as_ref()) {
-                return None;
-            }
-
-            Some(e.path())
+            Some(path)
         })
         .collect();
 
     children.sort(); // deterministic order
 
     for child in children {
-        scan_dir(&child, found, depth + 1);
+        scan_dir(&child, found, depth + 1, skip);
     }
 }
 
@@ -299,4 +326,66 @@ fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(path: &Path) {
+        std::fs::create_dir_all(path.join(".dip")).unwrap();
+        std::fs::write(path.join(".dip/docker-compose.yml"), "services: {}\n").unwrap();
+    }
+
+    fn found(root: &Path, home: &Path) -> Vec<String> {
+        let mut roots: Vec<String> = scan_from(root, home)
+            .into_iter()
+            .map(|p| {
+                p.root
+                    .strip_prefix(home)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        roots.sort();
+        roots
+    }
+
+    #[test]
+    fn a_folder_named_like_a_build_directory_is_still_searched() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        project(&home.join("Projects/go/shop"));
+        project(&home.join("Projects/target/landing"));
+        project(&home.join("Projects/vendor/portal"));
+        project(&home.join("Projects/Desktop/kiosk"));
+
+        assert_eq!(
+            found(home, home),
+            [
+                "Projects/Desktop/kiosk",
+                "Projects/go/shop",
+                "Projects/target/landing",
+                "Projects/vendor/portal"
+            ]
+        );
+    }
+
+    #[test]
+    fn build_output_gopath_and_home_folders_are_skipped() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        // Each of these would be found if its directory were searched.
+        project(&home.join("go/pkg/mod/example.com/x"));
+        project(&home.join("Desktop/screenshot-project"));
+        project(&home.join("Projects/crate/target/debug/fixture"));
+        std::fs::write(home.join("Projects/crate/Cargo.toml"), "").unwrap();
+        project(&home.join("Projects/shop/vendor/laravel/stub"));
+        std::fs::write(home.join("Projects/shop/composer.json"), "{}").unwrap();
+        project(&home.join("Projects/app/node_modules/pkg"));
+        project(&home.join("Projects/real"));
+
+        assert_eq!(found(home, home), ["Projects/real"]);
+    }
 }

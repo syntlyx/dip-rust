@@ -29,24 +29,23 @@ pub fn run(template: Option<&str>, no_color: bool) -> Result<()> {
     }
     println!();
 
-    let default_name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("my-project")
-        .to_string();
+    let default_name = default_project_name(cwd.file_name().and_then(|n| n.to_str()));
 
     let project_name = prompt("Project name", &default_name)?;
-    let domain = prompt("Domain", &format!("{project_name}.test"))?;
+    validate_project_name(&project_name)?;
+    let domain = prompt("Domain", &default_domain(&project_name))?.to_ascii_lowercase();
+    validate_domain(&domain)?;
 
     apply(&dip_dir, tmpl.map(|t| t.dir), &project_name, &domain)?;
 
-    // Record the template so `dip update-commands` can skip detection later
-    if let Some(t) = tmpl {
-        fs::write(
-            dip_dir.join(crate::commands::update_commands::TEMPLATE_MARKER),
-            t.name,
-        )?;
-    }
+    // Record the template so `dip update-commands` can skip detection later.
+    // "none" is recorded too: without it a bare project is guessed at from
+    // the names of its scripts, and one named like a template's would be
+    // taken for that template's.
+    fs::write(
+        dip_dir.join(crate::commands::update_commands::TEMPLATE_MARKER),
+        tmpl.map_or(crate::commands::update_commands::NO_TEMPLATE, |t| t.name),
+    )?;
 
     // ── summary ───────────────────────────────────────────────────────────────
     println!();
@@ -207,6 +206,65 @@ fn prompt_template() -> Result<Option<&'static templates::TemplateMeta>> {
     Ok(choice)
 }
 
+/// A project name Compose accepts, made from the directory's name: the
+/// directory is where the default comes from, and "My App" or "client.com"
+/// used to go into `.env` as they were and fail at the first `dip start`.
+fn default_project_name(dir_name: Option<&str>) -> String {
+    let mut slug = String::new();
+    for c in dir_name.unwrap_or_default().to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches(['-', '_']);
+    if slug.is_empty() {
+        "my-project".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+/// `<name>.test`, with the one character a project name may have and a
+/// hostname may not swapped out.
+fn default_domain(project_name: &str) -> String {
+    format!("{}.test", project_name.replace('_', "-"))
+}
+
+fn validate_project_name(name: &str) -> Result<()> {
+    if !name.is_empty() && crate::runtime::docker_api::normalize_project_name(name) == name {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "'{name}' cannot be a project name: Compose takes lowercase letters, digits, '-' and \
+         '_', starting with a letter or digit. Try: {}",
+        default_project_name(Some(name))
+    )
+}
+
+/// The domain goes into routes, the TLS certificate and the app's own URLs,
+/// so it has to be a hostname: dot-separated labels of letters, digits and
+/// hyphens.
+fn validate_domain(domain: &str) -> Result<()> {
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    if domain.len() <= 253 && domain.split('.').all(label_ok) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "'{domain}' is not a hostname: use letters, digits and hyphens, in parts separated by \
+         dots, like my-app.test"
+    )
+}
+
 fn prompt(label: &str, default: &str) -> Result<String> {
     print!("  {label} [{default}]: ");
     io::stdout().flush()?;
@@ -334,6 +392,61 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    // ── names ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_default_project_name_is_one_compose_accepts() {
+        for (dir, name) in [
+            ("shop", "shop"),
+            ("MyApp", "myapp"),
+            ("My App", "my-app"),
+            ("client.com", "client-com"),
+            ("_drafts_", "drafts"),
+            ("api_v2", "api_v2"),
+            ("Über Shop!!", "ber-shop"),
+            ("...", "my-project"),
+        ] {
+            let default = default_project_name(Some(dir));
+            assert_eq!(default, name, "{dir}");
+            validate_project_name(&default).unwrap_or_else(|e| panic!("{dir}: {e}"));
+        }
+        assert_eq!(default_project_name(None), "my-project");
+    }
+
+    #[test]
+    fn a_project_name_compose_would_refuse_is_refused_at_init() {
+        for name in ["MyApp", "my app", "client.com", "-shop", ""] {
+            assert!(validate_project_name(name).is_err(), "{name:?}");
+        }
+        let error = validate_project_name("My App").unwrap_err().to_string();
+        assert!(error.contains("Try: my-app"), "{error}");
+    }
+
+    #[test]
+    fn the_default_domain_is_a_hostname() {
+        assert_eq!(default_domain("shop"), "shop.test");
+        assert_eq!(default_domain("api_v2"), "api-v2.test");
+        validate_domain(&default_domain("api_v2")).unwrap();
+    }
+
+    #[test]
+    fn a_domain_has_to_be_a_hostname() {
+        for domain in ["shop.test", "api.shop.test", "a-b.c1.test", "localhost"] {
+            validate_domain(domain).unwrap_or_else(|e| panic!("{domain}: {e}"));
+        }
+        for domain in [
+            "my app.test",
+            "shop_x.test",
+            "-shop.test",
+            "shop..test",
+            ".test",
+            "",
+            "*.shop.test",
+        ] {
+            assert!(validate_domain(domain).is_err(), "{domain:?}");
+        }
+    }
 
     // ── substitute ────────────────────────────────────────────────────────────
 

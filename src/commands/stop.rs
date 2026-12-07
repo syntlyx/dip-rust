@@ -24,7 +24,8 @@ pub fn run(service: Option<String>, verbose: bool, no_color: bool) -> Result<()>
     let label = service.as_deref().unwrap_or("Containers");
     ctx.out.success(&format!("{label} stopped"));
 
-    proxy::apply_unsync(&ctx.rt.project, verbose, no_color);
+    // Only the stopped service's routes: the rest of the project still serves.
+    proxy::apply_unsync(&ctx.rt.project, service.as_deref(), verbose, no_color);
 
     if service.is_none() {
         hooks::run_post_stop(&ctx.rt.project, verbose, no_color);

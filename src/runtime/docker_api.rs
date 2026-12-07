@@ -241,17 +241,37 @@ pub(crate) enum Endpoint {
 /// IDs that the CLI then cannot find.
 pub(super) fn find_endpoint() -> Option<Endpoint> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_endpoint(
+    // The CLI keeps its config, and with it the contexts, wherever
+    // DOCKER_CONFIG says. Reading ~/.docker regardless answered from the
+    // default daemon while `docker` itself was talking to another one.
+    let config_dir = std::env::var_os("DOCKER_CONFIG")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".docker")));
+    resolve_endpoint_in(
         std::env::var("DOCKER_HOST").ok().as_deref(),
         std::env::var("DOCKER_CONTEXT").ok().as_deref(),
         home.as_deref(),
+        config_dir.as_deref(),
     )
 }
 
+/// [`resolve_endpoint_in`] with the docker config in its default place.
+#[cfg(test)]
 fn resolve_endpoint(
     docker_host: Option<&str>,
     docker_context: Option<&str>,
     home: Option<&Path>,
+) -> Option<Endpoint> {
+    let config_dir = home.map(|home| home.join(".docker"));
+    resolve_endpoint_in(docker_host, docker_context, home, config_dir.as_deref())
+}
+
+fn resolve_endpoint_in(
+    docker_host: Option<&str>,
+    docker_context: Option<&str>,
+    home: Option<&Path>,
+    config_dir: Option<&Path>,
 ) -> Option<Endpoint> {
     if let Some(host) = docker_host.filter(|h| !h.is_empty()) {
         // Explicit override — parse it or give up; never fall through to a
@@ -262,7 +282,7 @@ fn resolve_endpoint(
     let context = docker_context
         .filter(|c| !c.is_empty())
         .map(str::to_string)
-        .or_else(|| current_context(home?))
+        .or_else(|| current_context(config_dir?))
         .unwrap_or_else(|| "default".to_string());
 
     if context == "default" {
@@ -272,7 +292,7 @@ fn resolve_endpoint(
             .map(Endpoint::Unix);
     }
 
-    parse_endpoint(&context_host(home?, &context)?).filter(is_reachable)
+    parse_endpoint(&context_host(config_dir?, &context)?).filter(is_reachable)
 }
 
 /// `tcp://` and `http://` are the daemon's plaintext HTTP endpoints. `https://`
@@ -330,8 +350,8 @@ fn default_socket_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-fn current_context(home: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(home.join(".docker/config.json")).ok()?;
+fn current_context(config_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(config_dir.join("config.json")).ok()?;
     let config: Value = serde_json::from_str(&raw).ok()?;
     config["currentContext"].as_str().map(str::to_string)
 }
@@ -341,8 +361,8 @@ fn current_context(home: &Path) -> Option<String> {
 /// The CLI stores each context under a directory named after the SHA-256 of
 /// its name; rather than hashing, scan the handful of metadata files and match
 /// on the `Name` they carry.
-fn context_host(home: &Path, context: &str) -> Option<String> {
-    let meta_dir = home.join(".docker/contexts/meta");
+fn context_host(config_dir: &Path, context: &str) -> Option<String> {
+    let meta_dir = config_dir.join("contexts/meta");
     for entry in std::fs::read_dir(meta_dir).ok()? {
         let Ok(entry) = entry else { continue };
         let Ok(raw) = std::fs::read_to_string(entry.path().join("meta.json")) else {

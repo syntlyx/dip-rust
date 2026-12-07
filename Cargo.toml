@@ -35,6 +35,8 @@ rust_decimal = "1"
 # Only TryStreamExt::try_next over sqlx's row stream; sqlx already builds
 # futures-util, so this adds nothing (the `futures` facade pulled an executor).
 futures-util = { version = "0.3", default-features = false }
+# SHA-256 of a downloaded release (`dip update`). Already built for rustls.
+ring = { version = "0.17", default-features = false }
 
 # Template embedding
 include_dir = "0.7"

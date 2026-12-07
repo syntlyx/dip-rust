@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -14,6 +15,14 @@ use tokio_rustls::TlsAcceptor;
 
 use super::config::ProxyConfig;
 use super::{PooledClient, Routes};
+
+/// How long an accept loop waits after `accept` has failed.
+///
+/// The failure that matters is running out of file descriptors, and that one
+/// does not clear by trying again: `accept` fails at once, every time. Without
+/// a pause the loop took a whole core and wrote the same line to the log as
+/// fast as the disk allowed.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 pub async fn run(config: ProxyConfig) -> Result<()> {
     // Explicitly install ring as the TLS crypto provider.
@@ -72,10 +81,15 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
                 sig.recv().await;
                 match super::config::load() {
                     Ok(new_cfg) => {
-                        let mut w = routes.write().await;
                         let n = new_cfg.routes.len();
-                        *w = new_cfg.routes;
+                        *routes.write().await = new_cfg.routes;
                         eprintln!("dip-proxy: routes reloaded ({n} route(s))");
+                        // The file is only as fresh as the last `dip start` of
+                        // each project. Loading it must not undo what the
+                        // watcher learned since (a container that came back
+                        // with another address), so the running containers
+                        // are laid over it again.
+                        super::watcher::resync(&routes).await;
                     }
                     Err(e) => eprintln!("dip-proxy: config reload failed: {e}"),
                 }
@@ -108,6 +122,7 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("HTTP accept error: {e}");
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                     continue;
                 }
             };
@@ -132,6 +147,7 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("HTTPS accept error: {e}");
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                     continue;
                 }
             };

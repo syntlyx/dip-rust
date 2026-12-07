@@ -25,6 +25,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -56,6 +57,10 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Written only by the refresh task, read per-connect.
 static AGENT: RwLock<Option<SocketAddr>> = RwLock::new(None);
 
+/// Whether the agent coming and going is logged. The proxy daemon logs it;
+/// `dip share`, which shares the dialer, says what it needs in its own words.
+static LOG_CHANGES: AtomicBool = AtomicBool::new(true);
+
 /// Where refresh() gets its candidate address from — decided once at startup.
 #[derive(Clone, Copy)]
 enum Source {
@@ -76,12 +81,27 @@ impl Dialer {
     /// callers own the deadline (upstream.rs and DipConnector both wrap this).
     pub async fn connect(self, target: &str) -> Result<TcpStream, BoxError> {
         match self {
-            Dialer::Direct => Ok(TcpStream::connect(target).await?),
-            Dialer::Socks5(agent) => socks5_connect(agent, target)
+            Dialer::Socks5(agent) if !is_this_host(target) => socks5_connect(agent, target)
                 .await
                 .map_err(|failure| failure.describe(agent).into()),
+            _ => Ok(TcpStream::connect(target).await?),
         }
     }
+}
+
+/// Whether `target` ("host:port") names this machine's own loopback.
+///
+/// Such an upstream is a route added by hand to something listening on the
+/// host (`dip proxy add api.test 127.0.0.1:3000`). The agent lives on the
+/// other side, among the containers, where 127.0.0.1 is the agent itself —
+/// sent through it, the request could only ever be refused.
+fn is_this_host(target: &str) -> bool {
+    let host = target.rsplit_once(':').map_or(target, |(host, _port)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Why a connect through the agent failed, split by where the fault lies.
@@ -244,6 +264,12 @@ pub fn current() -> Dialer {
     }
 }
 
+/// `init`, without the log lines about the agent coming and going.
+pub async fn init_quietly() {
+    LOG_CHANGES.store(false, Ordering::Relaxed);
+    init().await;
+}
+
 /// Decide the detection source, run the first check (so the startup log line
 /// is accurate), and spawn the background recheck task.
 pub async fn init() {
@@ -314,6 +340,7 @@ async fn refresh(source: Source) {
 
     if live != known {
         match live {
+            _ if !LOG_CHANGES.load(Ordering::Relaxed) => {}
             Some(addr) => eprintln!(
                 "dip-proxy: whalet SOCKS agent live at {addr} — container connects go through it"
             ),
@@ -742,6 +769,40 @@ mod tests {
         let mut out = Vec::new();
         encode_target(target, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn upstreams_on_this_host_are_never_sent_through_the_agent() {
+        for target in [
+            "127.0.0.1:3000",
+            "localhost:3000",
+            "LocalHost:80",
+            "[::1]:8080",
+            "127.8.9.1:1",
+        ] {
+            assert!(is_this_host(target), "{target}");
+        }
+        for target in [
+            "172.18.0.5:80",
+            "shop-nginx-1:80",
+            "192.168.1.10:3000",
+            "localhost.test:80",
+        ] {
+            assert!(!is_this_host(target), "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_upstream_is_dialled_directly_in_socks_mode() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap().to_string();
+        // An agent address nothing listens on: going through it would fail.
+        let dead_agent: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        Dialer::Socks5(dead_agent)
+            .connect(&upstream)
+            .await
+            .expect("connected straight to the host listener");
     }
 
     #[test]

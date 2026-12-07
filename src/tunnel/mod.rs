@@ -127,9 +127,40 @@ fn is_ssh_noise(line: &str) -> bool {
     line.starts_with("Warning: Permanently added")
 }
 
+/// The tunnel's public URL, if `line` announces it.
+///
+/// localhost.run opens with a banner full of links — its docs, the admin
+/// site, an FAQ — and the first URL on any line used to be taken for the
+/// tunnel's, so `dip share` printed `https://admin.localhost.run/` as the
+/// public URL before the real one. The tunnel is announced on a line of its
+/// own, `<id>.lhr.life tunneled with tls termination, https://<id>.lhr.life`;
+/// the URL is taken from that line, `https` before `http`. Failing that, a
+/// bare `https://<id>.lhr.life` — the free tunnel domain, which no banner
+/// link uses — still counts, in case the wording changes.
 fn extract_url(line: &str) -> Option<&str> {
-    line.split_whitespace()
-        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+    let urls: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(|word| {
+            word.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '"' | '\''))
+                .trim_end_matches(['.', ';', ':', '!'])
+        })
+        .filter(|word| word.starts_with("https://") || word.starts_with("http://"))
+        .collect();
+
+    if line.contains("tunneled") {
+        return urls
+            .iter()
+            .find(|url| url.starts_with("https://"))
+            .or_else(|| urls.first())
+            .copied();
+    }
+    urls.into_iter().find(|url| {
+        let host = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let host = host.trim_end_matches('/');
+        !host.contains('/') && host.ends_with(".lhr.life")
+    })
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────
@@ -138,34 +169,79 @@ fn extract_url(line: &str) -> Option<&str> {
 mod tests {
     use super::extract_url;
 
+    /// A session as localhost.run prints it for an anonymous tunnel: the
+    /// banner, the announcement, and the advice after it. Written from its
+    /// published banner, not captured — tests never open a real tunnel —
+    /// and the ids are made up.
+    const SESSION: &str = "\
+===============================================================================
+Welcome to localhost.run!
+
+Follow your favourite reverse tunnel at [https://twitter.com/localhost_run].
+
+To set up and manage custom domains go to https://admin.localhost.run/
+
+More details on custom domains (and how to enable subdomains of your custom
+domain) at https://localhost.run/docs/custom-domains
+
+If you get a permission denied error check the faq for how to connect with a key or
+create a free tunnel without a key at [http://localhost:3000/docs/faq#generating-an-ssh-key].
+
+To explore using localhost.run visit the documentation site:
+https://localhost.run/docs/
+
+===============================================================================
+
+
+** your connection id is 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d, please mention it if you send me a message about an issue. **
+
+authenticated as anonymous user
+4f2c9e1a7b3d5e.lhr.life tunneled with tls termination, https://4f2c9e1a7b3d5e.lhr.life
+create an account and add your key for a longer lasting domain name. see https://localhost.run/docs/forever-free/ for more information.
+Open your tunnel address on your mobile with this QR:
+";
+
     #[test]
-    fn extracts_https_url_from_plain_line() {
+    fn of_a_whole_session_only_the_tunnel_is_taken() {
+        let urls: Vec<&str> = SESSION.lines().filter_map(extract_url).collect();
+        assert_eq!(urls, ["https://4f2c9e1a7b3d5e.lhr.life"]);
+    }
+
+    #[test]
+    fn the_announcement_gives_its_https_url() {
         assert_eq!(
-            extract_url("https://abc123.lhr.life"),
-            Some("https://abc123.lhr.life")
+            extract_url("abc.lhr.life tunneled with tls termination, https://abc.lhr.life"),
+            Some("https://abc.lhr.life")
         );
-    }
-
-    #[test]
-    fn extracts_url_from_server_message_with_prefix_text() {
-        // localhost.run typically prints something like:
-        // "   == ======= ===== == https://abc.lhr.life"
-        let line = "== ======= ===== == https://abc123def.lhr.life";
-        assert_eq!(extract_url(line), Some("https://abc123def.lhr.life"));
-    }
-
-    #[test]
-    fn extracts_http_url() {
+        // A custom domain, announced the same way.
         assert_eq!(
-            extract_url("tunneled at http://abc.lhr.life"),
+            extract_url("shop.example.com tunneled with tls termination, https://shop.example.com"),
+            Some("https://shop.example.com")
+        );
+        assert_eq!(
+            extract_url("abc.lhr.life tunneled, http://abc.lhr.life"),
             Some("http://abc.lhr.life")
         );
     }
 
     #[test]
-    fn prefers_first_url_when_multiple_present() {
-        let line = "https://first.lhr.life or https://second.lhr.life";
-        assert_eq!(extract_url(line), Some("https://first.lhr.life"));
+    fn a_bare_tunnel_url_still_counts() {
+        assert_eq!(
+            extract_url("https://abc123.lhr.life"),
+            Some("https://abc123.lhr.life")
+        );
+        assert_eq!(
+            extract_url("== ======= ===== == https://abc123def.lhr.life."),
+            Some("https://abc123def.lhr.life")
+        );
+    }
+
+    #[test]
+    fn banner_links_are_not_the_tunnel() {
+        assert_eq!(extract_url("go to https://admin.localhost.run/"), None);
+        assert_eq!(extract_url("https://localhost.run/docs/"), None);
+        assert_eq!(extract_url("at [https://twitter.com/localhost_run]."), None);
+        assert_eq!(extract_url("see https://x.lhr.life/docs for more"), None);
     }
 
     #[test]
@@ -173,18 +249,6 @@ mod tests {
         assert_eq!(extract_url("connecting to localhost.run..."), None);
         assert_eq!(extract_url(""), None);
         assert_eq!(extract_url("   "), None);
-    }
-
-    #[test]
-    fn does_not_match_bare_domain_without_scheme() {
         assert_eq!(extract_url("abc.lhr.life"), None);
-    }
-
-    #[test]
-    fn handles_trailing_punctuation_in_url() {
-        // URL at end of sentence — punctuation stays as part of the token
-        // (we don't strip it, but the URL is still found)
-        let line = "visit https://abc.lhr.life.";
-        assert!(extract_url(line).is_some());
     }
 }

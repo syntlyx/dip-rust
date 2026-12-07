@@ -101,10 +101,10 @@ async fn spawn_proxy(routes: Routes, connect_timeout: Duration) -> SocketAddr {
 }
 
 fn routes_for(domain: &str, upstream: SocketAddr) -> Routes {
-    Arc::new(RwLock::new(vec![Route {
-        domain: domain.to_string(),
-        upstream: upstream.to_string(),
-    }]))
+    Arc::new(RwLock::new(vec![Route::found(
+        domain,
+        upstream.to_string(),
+    )]))
 }
 
 fn test_client() -> Client<HttpConnector, Full<Bytes>> {

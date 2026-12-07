@@ -7,6 +7,24 @@ use anyhow::Result;
 use crate::commands::ctx::Ctx;
 use crate::utils::ensure_executable;
 
+/// Split what followed `dip run` into the script name and its arguments.
+///
+/// A `--` straight after the name is dropped: it was the way to pass a
+/// dash-argument while dip still parsed those itself, and scripts written
+/// against that must not start receiving it.
+pub fn split_script(script_and_args: &[String]) -> (Option<&str>, &[String]) {
+    match script_and_args.split_first() {
+        Some((script, args)) => {
+            let args = match args.split_first() {
+                Some((separator, rest)) if separator == "--" => rest,
+                _ => args,
+            };
+            (Some(script.as_str()), args)
+        }
+        None => (None, &[]),
+    }
+}
+
 pub fn run(script: Option<&str>, args: &[String], verbose: bool, no_color: bool) -> Result<()> {
     let ctx = Ctx::load(verbose, no_color)?;
     let commands_dir = ctx.rt.project.dip_dir.join("commands");
@@ -162,4 +180,62 @@ fn read_description(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::split_script;
+    use crate::cli::{Cli, Commands};
+
+    /// What `dip <argv>` hands to the script, and whether dip took `-v` itself.
+    fn parse(argv: &[&str]) -> (Option<String>, Vec<String>, bool) {
+        let cli = Cli::try_parse_from(std::iter::once("dip").chain(argv.iter().copied()))
+            .unwrap_or_else(|e| panic!("dip {argv:?} did not parse: {e}"));
+        let Commands::Run { script_and_args } = cli.command else {
+            panic!("dip {argv:?} is not `dip run`");
+        };
+        let (script, args) = split_script(&script_and_args);
+        (script.map(str::to_string), args.to_vec(), cli.verbose)
+    }
+
+    #[test]
+    fn options_after_the_script_name_belong_to_the_script() {
+        for flag in ["-v", "--verbose", "-h", "--help", "--no-color", "-vvv"] {
+            let (script, args, verbose) = parse(&["run", "composer", flag, "install"]);
+            assert_eq!(script.as_deref(), Some("composer"), "{flag}");
+            assert_eq!(args, [flag, "install"], "{flag}");
+            assert!(!verbose, "{flag} switched on dip's own verbose mode");
+        }
+    }
+
+    #[test]
+    fn options_before_the_script_name_are_dips_own() {
+        for argv in [
+            ["-v", "run", "composer", "install"],
+            ["run", "-v", "composer", "install"],
+        ] {
+            let (script, args, verbose) = parse(&argv);
+            assert_eq!(script.as_deref(), Some("composer"));
+            assert_eq!(args, ["install"]);
+            assert!(verbose);
+        }
+    }
+
+    #[test]
+    fn a_separator_after_the_script_name_is_still_dropped() {
+        let (_, args, _) = parse(&["run", "composer", "--", "-v", "install"]);
+        assert_eq!(args, ["-v", "install"]);
+
+        let (_, args, _) = parse(&["run", "npm", "run", "build", "--", "--watch"]);
+        assert_eq!(args, ["run", "build", "--", "--watch"]);
+    }
+
+    #[test]
+    fn no_script_lists_them() {
+        let (script, args, _) = parse(&["run"]);
+        assert_eq!(script, None);
+        assert!(args.is_empty());
+    }
 }

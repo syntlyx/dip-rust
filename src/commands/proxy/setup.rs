@@ -8,7 +8,7 @@ use crate::proxy::certs;
 use crate::proxy::config::{self, ProxyConfig};
 use crate::utils::output::Output;
 
-use super::daemon::{daemon_pid, run_stop, spawn_daemon};
+use super::daemon::{daemon_pid, run_stop, spawn_daemon_reported};
 
 // ─── public commands ──────────────────────────────────────────────────────────
 
@@ -17,6 +17,14 @@ pub fn run_init(no_color: bool) -> Result<()> {
     let out = Output::new(no_color);
 
     std::fs::create_dir_all(crate::dirs::proxy_dir())?;
+
+    // The TLDs dip set up DNS for before this run, from the config as saved:
+    // their resolver files are the only ones it may take away again.
+    let previous_tlds = if config::config_path().exists() {
+        config::load().map(|cfg| cfg.tlds).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // 1. Ensure CA exists
     out.info("Setting up Certificate Authority...");
@@ -48,15 +56,23 @@ pub fn run_init(no_color: bool) -> Result<()> {
             "Cert regenerated: {}",
             certs::srv_cert_path().display()
         ));
+        // A running proxy read the old one at startup and keeps serving it.
+        if daemon_pid().is_some() {
+            out.info("TLS cert updated — restarting proxy...");
+            run_stop(no_color)?;
+            spawn_daemon_reported(&out);
+        }
     } else {
         out.success(&format!("Cert: {}", certs::srv_cert_path().display()));
     }
 
     // 4. Write default config if missing
+    let lock = config::lock()?;
     if !config::config_path().exists() {
         config::save(&ProxyConfig::default())?;
         out.success(&format!("Config: {}", config::config_path().display()));
     }
+    drop(lock);
 
     // 5. Interactive DNS wizard
     println!();
@@ -91,7 +107,7 @@ pub fn run_init(no_color: bool) -> Result<()> {
         }
 
         out.info("Setting up DNS...");
-        if let Err(e) = dns::setup_once(&cfg.tlds, cfg.dns_port, &out) {
+        if let Err(e) = dns::setup_once(&cfg.tlds, &previous_tlds, cfg.dns_port, &out) {
             out.warning(&format!("DNS setup failed: {e}"));
         }
     } else {
@@ -113,6 +129,7 @@ pub fn run_init(no_color: bool) -> Result<()> {
 pub fn run_config(tld: Option<&str>, dns_port: Option<u16>, no_color: bool) -> Result<()> {
     let out = Output::new(no_color);
     let mut cfg = config::load()?;
+    let previous_tlds = cfg.tlds.clone();
     let mut changed = false;
 
     if let Some(tld_arg) = tld {
@@ -138,12 +155,12 @@ pub fn run_config(tld: Option<&str>, dns_port: Option<u16>, no_color: bool) -> R
         config::save(&cfg)?;
         out.success("Config saved");
 
-        dns::sync_resolver_files(&cfg.tlds, cfg.dns_port, &out);
+        dns::sync_resolver_files(&cfg.tlds, &previous_tlds, cfg.dns_port, &out);
 
         if daemon_pid().is_some() {
             out.info("Restarting proxy to apply changes...");
             run_stop(no_color)?;
-            spawn_daemon(&out, false)?;
+            spawn_daemon_reported(&out);
         }
     }
 

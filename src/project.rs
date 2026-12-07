@@ -54,14 +54,36 @@ impl ProjectConfig {
         // uid/gid: on Linux this spawns `id -u` / `id -g`, so do it once here.
         let (uid, gid) = get_uid_gid();
 
-        let mut env: HashMap<String, String> = std::env::vars().collect();
+        // `vars_os`, converted leniently: `vars` panics on a variable that is
+        // not valid Unicode, and one such variable anywhere in the shell
+        // would take every project command down with it.
+        let mut env: HashMap<String, String> = std::env::vars_os()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
         env.extend(env_vars);
         env.insert(
             config::ENV_PROJECT_ROOT.to_string(),
             root_dir.to_string_lossy().into_owned(),
         );
         env.insert(config::ENV_PROJECT_NAME.to_string(), project_name.clone());
-        env.insert(config::ENV_COMPOSE_NAME.to_string(), project_name.clone());
+        // Compose refuses a project name that is not already in its own
+        // normal form ("MyApp", "client.com"), so that form is what it gets;
+        // PROJECT_NAME stays as written, for the project's own files.
+        let compose_name = crate::runtime::docker_api::normalize_project_name(&project_name);
+        if compose_name.is_empty() {
+            anyhow::bail!(
+                "{}='{}' in {} has no letter or digit Compose could name the project by",
+                config::ENV_PROJECT_NAME,
+                project_name,
+                env_file.display()
+            );
+        }
+        env.insert(config::ENV_COMPOSE_NAME.to_string(), compose_name);
         env.insert(
             config::ENV_DIP_DIR.to_string(),
             dip_dir.to_string_lossy().into_owned(),

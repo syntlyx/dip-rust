@@ -14,6 +14,10 @@ use crate::utils::output::Output;
 /// Written by `dip init` and refreshed here so detection is only needed once.
 pub(crate) const TEMPLATE_MARKER: &str = ".template";
 
+/// What the marker says, and what the template argument takes, for a project
+/// that was scaffolded from the shared base alone.
+pub(crate) const NO_TEMPLATE: &str = "none";
+
 /// Sibling of `commands/` where the previous version of an updated script is
 /// kept. Outside `commands/` so `dip run` never lists backups as scripts.
 const BACKUP_DIR: &str = "commands.bak";
@@ -87,7 +91,7 @@ pub fn update_in(
                     let rel_in_commands = Path::new(rel)
                         .strip_prefix("commands")
                         .unwrap_or(Path::new(rel));
-                    let backup = dip_dir.join(BACKUP_DIR).join(rel_in_commands);
+                    let backup = free_backup_path(&dip_dir.join(BACKUP_DIR).join(rel_in_commands));
                     if let Some(parent) = backup.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -107,12 +111,35 @@ pub fn update_in(
         }
     }
 
-    // Remember the template so the next run skips detection.
+    // Remember the template so the next run skips detection. Only one that
+    // was named or detected: a project nothing matched keeps being detected,
+    // in case a later template does match it.
     if !dry_run && let Some(t) = tmpl {
         fs::write(dip_dir.join(TEMPLATE_MARKER), t.name)?;
+    } else if !dry_run && template == Some(NO_TEMPLATE) {
+        fs::write(dip_dir.join(TEMPLATE_MARKER), NO_TEMPLATE)?;
     }
 
     Ok(summary)
+}
+
+/// `wanted`, or the first of `wanted.1`, `wanted.2`, … that is not taken.
+///
+/// A backup is the only copy of what the script was before, and the first
+/// one may well be something written by hand: a second update must not
+/// write over it.
+fn free_backup_path(wanted: &Path) -> std::path::PathBuf {
+    if !wanted.exists() {
+        return wanted.to_path_buf();
+    }
+    (1u32..)
+        .map(|n| {
+            let mut name = wanted.as_os_str().to_os_string();
+            name.push(format!(".{n}"));
+            std::path::PathBuf::from(name)
+        })
+        .find(|candidate| !candidate.exists())
+        .expect("an unused backup name")
 }
 
 fn write_script(dest: &Path, content: &[u8]) -> Result<()> {
@@ -135,12 +162,22 @@ fn resolve_template(
     out: &Output,
 ) -> Result<Option<&'static TemplateMeta>> {
     if let Some(name) = template {
+        if name == NO_TEMPLATE {
+            out.info("Template: none — updating shared scripts only");
+            return Ok(None);
+        }
         let t = templates::find(name)?;
         out.info(&format!("Template: {}", t.name));
         return Ok(Some(t));
     }
 
     if let Ok(name) = fs::read_to_string(dip_dir.join(TEMPLATE_MARKER)) {
+        if name.trim() == NO_TEMPLATE {
+            out.info(&format!(
+                "Template: none (from .dip/{TEMPLATE_MARKER}) — updating shared scripts only"
+            ));
+            return Ok(None);
+        }
         match templates::find(name.trim()) {
             Ok(t) => {
                 out.info(&format!(
@@ -254,6 +291,61 @@ mod tests {
 
     fn quiet() -> Output {
         Output::new(true)
+    }
+
+    #[test]
+    fn a_second_update_keeps_the_first_backup() {
+        let tmp = scaffold("drupal");
+        let drush = tmp.path().join("commands/drush");
+
+        fs::write(&drush, "#!/bin/sh\necho written by hand\n").unwrap();
+        update_in(tmp.path(), None, false, &quiet()).unwrap();
+        fs::write(&drush, "#!/bin/sh\necho edited again\n").unwrap();
+        update_in(tmp.path(), None, false, &quiet()).unwrap();
+
+        let backup = |name: &str| fs::read_to_string(tmp.path().join("commands.bak").join(name));
+        assert!(backup("drush").unwrap().contains("written by hand"));
+        assert!(backup("drush.1").unwrap().contains("edited again"));
+    }
+
+    #[test]
+    fn a_bare_project_is_not_taken_for_a_template_by_its_script_names() {
+        let tmp = TempDir::new().unwrap();
+        crate::commands::init::apply(tmp.path(), None, "proj", "proj.test").unwrap();
+        fs::write(tmp.path().join(TEMPLATE_MARKER), NO_TEMPLATE).unwrap();
+        // Named like the rust template's wrapper, but the project's own.
+        let cargo = tmp.path().join("commands/cargo");
+        fs::write(&cargo, "#!/bin/sh\necho my own cargo wrapper\n").unwrap();
+
+        let summary = update_in(tmp.path(), None, false, &quiet()).unwrap();
+
+        assert!(summary.updated.is_empty(), "updated: {:?}", summary.updated);
+        assert!(summary.added.is_empty(), "added: {:?}", summary.added);
+        assert!(
+            fs::read_to_string(&cargo)
+                .unwrap()
+                .contains("my own cargo wrapper")
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(TEMPLATE_MARKER)).unwrap(),
+            NO_TEMPLATE
+        );
+    }
+
+    #[test]
+    fn none_can_be_asked_for_by_name() {
+        let tmp = scaffold("rust");
+        fs::remove_file(tmp.path().join(TEMPLATE_MARKER)).ok();
+        let cargo = tmp.path().join("commands/cargo");
+        fs::write(&cargo, "#!/bin/sh\necho my own cargo wrapper\n").unwrap();
+
+        let summary = update_in(tmp.path(), Some(NO_TEMPLATE), false, &quiet()).unwrap();
+
+        assert!(summary.updated.is_empty(), "updated: {:?}", summary.updated);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(TEMPLATE_MARKER)).unwrap(),
+            NO_TEMPLATE
+        );
     }
 
     #[test]

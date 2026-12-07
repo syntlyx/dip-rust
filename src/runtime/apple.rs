@@ -7,9 +7,10 @@ use crate::utils::style::Stylize;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::db::{DbConfig, DbService, MySqlBackend, PostgresBackend};
+use crate::db::DbService;
 use crate::runtime::compose_file::{self, ComposeConfig, ServiceConfig};
 use crate::utils::env;
+use crate::utils::log_filter::LogFilter;
 use crate::utils::log_verbose;
 use crate::utils::output::{Output, colorize_compose_line, service_color};
 
@@ -65,7 +66,7 @@ impl ContainerRuntime for AppleContainerRuntime {
 
     fn compose_stream(&self, ctx: &BackendCtx, args: &[&str], passthrough: bool) -> Result<i32> {
         match args.first().copied() {
-            Some("logs") => stream_logs(ctx, args, &[]).map(|_| 0),
+            Some("logs") => stream_logs(ctx, args, &LogFilter::default()).map(|_| 0),
             Some("exec") => exec_service(ctx, args, passthrough),
             Some("top") => top_services(ctx, args).map(|_| 0),
             _ => unsupported_compose::<i32>(args),
@@ -76,10 +77,10 @@ impl ContainerRuntime for AppleContainerRuntime {
         &self,
         ctx: &BackendCtx,
         args: &[&str],
-        keywords: &[&str],
+        filter: &LogFilter,
     ) -> Result<()> {
         match args.first().copied() {
-            Some("logs") => stream_logs(ctx, args, keywords),
+            Some("logs") => stream_logs(ctx, args, filter),
             _ => unsupported_compose(args),
         }
     }
@@ -480,12 +481,12 @@ fn exec_service(ctx: &BackendCtx, args: &[&str], passthrough: bool) -> Result<i3
     Ok(code)
 }
 
-fn stream_logs(ctx: &BackendCtx, args: &[&str], keywords: &[&str]) -> Result<()> {
+fn stream_logs(ctx: &BackendCtx, args: &[&str], filter: &LogFilter) -> Result<()> {
     let config = compose_file::load_project_compose(ctx.project)?;
     let targets = log_targets(&config, args)?;
     let follow = args.iter().any(|arg| *arg == "-f" || *arg == "--follow");
     if follow && targets.len() > 1 {
-        return stream_multi_logs(ctx, &targets, args, keywords);
+        return stream_multi_logs(ctx, &targets, args, filter);
     }
     for target in targets {
         let container = container_name(ctx, &target);
@@ -499,7 +500,7 @@ fn stream_logs(ctx: &BackendCtx, args: &[&str], keywords: &[&str]) -> Result<()>
         }
         translated.push(container);
 
-        stream_container_output(ctx, &translated, keywords)?;
+        stream_container_output(ctx, &translated, filter)?;
     }
     Ok(())
 }
@@ -508,7 +509,7 @@ fn stream_multi_logs(
     ctx: &BackendCtx,
     targets: &[String],
     args: &[&str],
-    keywords: &[&str],
+    filter: &LogFilter,
 ) -> Result<()> {
     let mut children = Vec::new();
     let mut handles = Vec::new();
@@ -534,7 +535,7 @@ fn stream_multi_logs(
             handles.push(spawn_log_reader(
                 target.clone(),
                 stdout,
-                keywords,
+                filter,
                 ctx.no_color,
             ));
         }
@@ -542,7 +543,7 @@ fn stream_multi_logs(
             handles.push(spawn_log_reader(
                 target.clone(),
                 stderr,
-                keywords,
+                filter,
                 ctx.no_color,
             ));
         }
@@ -575,20 +576,19 @@ fn stream_multi_logs(
 fn spawn_log_reader<R>(
     service: String,
     stream: R,
-    keywords: &[&str],
+    filter: &LogFilter,
     no_color: bool,
 ) -> std::thread::JoinHandle<()>
 where
     R: std::io::Read + Send + 'static,
 {
-    let keywords: Vec<String> = keywords.iter().map(|kw| kw.to_ascii_lowercase()).collect();
+    let filter = filter.clone();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stream)
             .lines()
             .map_while(Result::ok)
         {
-            let lower = line.to_ascii_lowercase();
-            if !keywords.is_empty() && !keywords.iter().any(|kw| lower.contains(kw)) {
+            if !filter.matches(&line) {
                 continue;
             }
 
@@ -725,70 +725,16 @@ fn apple_db_services(ctx: &BackendCtx) -> Result<Vec<DbService>> {
             c.pointer("/configuration/initProcess/environment")
                 .unwrap_or(&Value::Null),
         );
-        if let Some(service) = db_service_from_parts(service_name, container_id, db_type, &env) {
+        // The same reading of a `dip.db` label as with Docker, so both
+        // runtimes take the same images' defaults and MariaDB's variables.
+        if let Some(service) =
+            super::docker::db_service_from_parts(service_name, container_id, db_type, &env)
+        {
             services.push(service);
         }
     }
 
     Ok(services)
-}
-
-fn db_service_from_parts(
-    service_name: String,
-    container_id: String,
-    db_type: &str,
-    env: &std::collections::HashMap<String, String>,
-) -> Option<DbService> {
-    match db_type {
-        "mysql" => {
-            let db_name = env.get("MYSQL_DATABASE").cloned().unwrap_or_default();
-            let password = env.get("MYSQL_ROOT_PASSWORD").cloned().unwrap_or_default();
-            if db_name.is_empty() || password.is_empty() {
-                return None;
-            }
-            Some(DbService {
-                service_name,
-                container_id,
-                backend: Box::new(MySqlBackend),
-                config: DbConfig {
-                    db_name,
-                    password,
-                    user: "root".to_string(),
-                },
-            })
-        }
-        "postgres" => {
-            let db_name = env
-                .get("POSTGRES_DB")
-                .or_else(|| env.get("PGDATABASE"))
-                .cloned()
-                .unwrap_or_default();
-            let password = env
-                .get("POSTGRES_PASSWORD")
-                .or_else(|| env.get("PGPASSWORD"))
-                .cloned()
-                .unwrap_or_default();
-            if db_name.is_empty() || password.is_empty() {
-                return None;
-            }
-            let user = env
-                .get("POSTGRES_USER")
-                .or_else(|| env.get("PGUSER"))
-                .cloned()
-                .unwrap_or_else(|| "postgres".to_string());
-            Some(DbService {
-                service_name,
-                container_id,
-                backend: Box::new(PostgresBackend),
-                config: DbConfig {
-                    db_name,
-                    password,
-                    user,
-                },
-            })
-        }
-        _ => None,
-    }
 }
 
 fn run_healthcheck(ctx: &BackendCtx, container: &str, service: &ServiceConfig) -> String {
@@ -1434,7 +1380,7 @@ fn command_output_message(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-fn stream_container_output(ctx: &BackendCtx, args: &[String], keywords: &[&str]) -> Result<()> {
+fn stream_container_output(ctx: &BackendCtx, args: &[String], filter: &LogFilter) -> Result<()> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     log_container_cmd(ctx.verbose, &refs);
     let mut child = command_owned(args)
@@ -1451,11 +1397,7 @@ fn stream_container_output(ctx: &BackendCtx, args: &[String], keywords: &[&str])
         .lines()
         .map_while(Result::ok)
     {
-        if keywords.is_empty()
-            || keywords
-                .iter()
-                .any(|kw| line.to_ascii_lowercase().contains(&kw.to_ascii_lowercase()))
-        {
+        if filter.matches(&line) {
             println!("{}", colorize_compose_line(&line, ctx.no_color));
         }
     }

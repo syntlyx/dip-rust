@@ -2,6 +2,7 @@ use crate::utils::style::Stylize;
 use anyhow::Result;
 
 use crate::commands::ctx::Ctx;
+use crate::utils::log_filter::LogFilter;
 use crate::utils::output::service_color;
 
 // ─── predefined filter keyword sets ──────────────────────────────────────────
@@ -78,17 +79,15 @@ pub fn run(
         args.push(svc.as_str());
     }
 
-    // Resolve keywords from flags + --grep.
-    let keywords = resolve_keywords(grep.as_deref(), errors, warn, sql, http, slow);
+    let filter = resolve_filter(grep.as_deref(), errors, warn, sql, http, slow);
 
-    if let Some(ref kws) = keywords {
+    if let Some(ref filter) = filter {
         // Print active filters in the header.
         let active = active_label(grep.as_deref(), errors, warn, sql, http, slow);
         eprintln!("  {} {}", "filter:".dimmed(), active.yellow().bold());
         eprintln!("{}", "─".repeat(50));
         ctx.out.info("Ctrl+C to exit");
-        let kw_refs: Vec<&str> = kws.iter().map(String::as_str).collect();
-        ctx.rt.compose_stream_grep(&args, &kw_refs)?;
+        ctx.rt.compose_stream_grep(&args, filter)?;
     } else {
         ctx.out.info("Ctrl+C to exit");
         ctx.rt.compose_stream(&args, false)?;
@@ -99,36 +98,29 @@ pub fn run(
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-fn resolve_keywords(
+/// The filter the flags ask for; `None` when they ask for none.
+fn resolve_filter(
     grep: Option<&str>,
     errors: bool,
     warn: bool,
     sql: bool,
     http: bool,
     slow: bool,
-) -> Option<Vec<String>> {
-    let mut kws: Vec<String> = Vec::new();
-
-    if let Some(p) = grep {
-        kws.push(p.to_lowercase());
+) -> Option<LogFilter> {
+    let mut words: Vec<String> = Vec::new();
+    for (chosen, set) in [
+        (errors, ERRORS),
+        (warn, WARN),
+        (sql, SQL),
+        (http, HTTP),
+        (slow, SLOW),
+    ] {
+        if chosen {
+            words.extend(set.iter().map(|w| w.to_string()));
+        }
     }
-    if errors {
-        kws.extend(ERRORS.iter().map(|s| s.to_string()));
-    }
-    if warn {
-        kws.extend(WARN.iter().map(|s| s.to_string()));
-    }
-    if sql {
-        kws.extend(SQL.iter().map(|s| s.to_string()));
-    }
-    if http {
-        kws.extend(HTTP.iter().map(|s| s.to_string()));
-    }
-    if slow {
-        kws.extend(SLOW.iter().map(|s| s.to_string()));
-    }
-
-    if kws.is_empty() { None } else { Some(kws) }
+    let filter = LogFilter::new(grep, words);
+    (!filter.is_empty()).then_some(filter)
 }
 
 fn active_label(
@@ -140,9 +132,6 @@ fn active_label(
     slow: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(p) = grep {
-        parts.push(format!("\"{}\"", p));
-    }
     if errors {
         parts.push("--errors".into());
     }
@@ -158,5 +147,34 @@ fn active_label(
     if slow {
         parts.push("--slow".into());
     }
-    parts.join(" + ")
+    let categories = parts.join(" + ");
+    match grep.filter(|p| !p.is_empty()) {
+        Some(p) if categories.is_empty() => format!("\"{p}\""),
+        Some(p) => format!("\"{p}\" in {categories}"),
+        None => categories,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_says_grep_narrows_the_categories() {
+        let label = |grep, errors, warn| active_label(grep, errors, warn, false, false, false);
+        assert_eq!(
+            label(Some("api"), true, true),
+            "\"api\" in --errors + --warn"
+        );
+        assert_eq!(label(Some("api"), false, false), "\"api\"");
+        assert_eq!(label(None, true, false), "--errors");
+    }
+
+    #[test]
+    fn no_flags_means_no_filter() {
+        assert!(resolve_filter(None, false, false, false, false, false).is_none());
+        let filter = resolve_filter(Some("api"), true, false, false, false, false).unwrap();
+        assert!(filter.matches("api: fatal"));
+        assert!(!filter.matches("web: fatal"));
+    }
 }

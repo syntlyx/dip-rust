@@ -1,5 +1,6 @@
 pub mod containers;
 pub mod env;
+pub mod log_filter;
 pub mod notify;
 pub mod output;
 pub mod spinner;
@@ -93,4 +94,58 @@ where
         }
     }
     out
+}
+
+/// The lines of a child process's output, whatever bytes they hold.
+///
+/// `BufRead::lines` stops being usable at the first byte that is not UTF-8,
+/// and a loop that ends there drops the reader, which closes the pipe the
+/// child is still writing to: one Latin-1 character in a log or a build step
+/// used to cut the output short and take the command down with it. Here such
+/// bytes become U+FFFD and reading goes on to the real end of the stream.
+pub fn lossy_lines<R: std::io::Read>(reader: R) -> impl Iterator<Item = String> {
+    use std::io::BufRead;
+
+    let mut reader = std::io::BufReader::new(reader);
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                }
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lossy_lines;
+
+    #[test]
+    fn lossy_lines_reads_past_bytes_that_are_not_utf8() {
+        let output: &[u8] = b"first\ncaf\xe9 ol\xe9\r\n\nlast without newline";
+        let lines: Vec<String> = lossy_lines(output).collect();
+        assert_eq!(
+            lines,
+            [
+                "first",
+                "caf\u{fffd} ol\u{fffd}",
+                "",
+                "last without newline"
+            ]
+        );
+    }
+
+    #[test]
+    fn lossy_lines_of_nothing_is_nothing() {
+        assert_eq!(lossy_lines(&b""[..]).count(), 0);
+    }
 }
