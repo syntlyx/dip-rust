@@ -143,24 +143,35 @@ mod tests {
         );
     }
 
-    /// Runs the wrapper in this machine's own shell, with neither name
-    /// installed under the MySQL spelling.
+    /// Runs the wrapper in this machine's own shell, against stand-ins for
+    /// the client programs. PATH holds nothing but them: a machine that has
+    /// a real `mysqldump` — GitHub's Ubuntu runners do — would otherwise pick
+    /// it over the stand-in.
     #[test]
-    fn the_wrapper_falls_back_to_the_mariadb_name() {
+    fn the_wrapper_takes_the_mysql_name_and_falls_back_to_the_mariadb_one() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("mariadb-dump");
-        std::fs::write(&fake, "#!/bin/sh\necho \"mariadb-dump $*\"\n").unwrap();
-        crate::utils::ensure_executable(&fake).unwrap();
+        let install = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\"\n")).unwrap();
+            crate::utils::ensure_executable(&path).unwrap();
+        };
+        let run = || {
+            let command = client("mysqldump", ["-uroot".to_string(), "shop".to_string()]);
+            assert_eq!(command[0], "sh");
+            let out = std::process::Command::new("/bin/sh")
+                .args(&command[1..])
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
 
-        let command = client("mysqldump", ["-uroot".to_string(), "shop".to_string()]);
-        let out = std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "mariadb-dump -uroot shop\n"
-        );
+        // MariaDB 11: only MariaDB's name.
+        install("mariadb-dump");
+        assert_eq!(run(), "mariadb-dump -uroot shop\n");
+
+        // MySQL, and MariaDB 10: the MySQL name is there and wins.
+        install("mysqldump");
+        assert_eq!(run(), "mysqldump -uroot shop\n");
     }
 }
