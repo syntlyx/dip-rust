@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-07
+
+A review of the code and of every template. Fixes across the project lifecycle, the proxy, `dip share`, `dip update` and the databases; `dip db migrate` now carries indexes and foreign keys in both directions and says what it cannot carry; all 17 templates start again on current runtimes; and dip says when a newer release is out.
+
+Some behaviour changes on the way: `.dip/.env` values are expanded as Compose expands them, so a literal `$` is written `$$` or in single quotes; `dip db migrate` exits 2 when it finishes with warnings; and `dip update` installs only a release that publishes `SHA256SUMS`, which every release from this one does.
 
 ### Added
 

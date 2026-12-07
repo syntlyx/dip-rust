@@ -15,7 +15,7 @@ The script downloads the release binary for the machine into `~/.local/bin`. Bin
 Pass `--version` to install a particular release, or `--uninstall` to remove dip:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/syntlyx/dip-rust/main/install.sh | bash -s -- --version 0.2.1
+curl -fsSL https://raw.githubusercontent.com/syntlyx/dip-rust/main/install.sh | bash -s -- --version 0.2.2
 curl -fsSL https://raw.githubusercontent.com/syntlyx/dip-rust/main/install.sh | bash -s -- --uninstall
 ```
 
