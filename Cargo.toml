@@ -23,17 +23,18 @@ http-body-util = "0.1"
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls-pki-types = "1.15"
 
-# SOCKS5 dialing through the dip macOS agent (rootless access to container
-# networks); tower-service is just the Service trait for the custom connector.
-tokio-socks = "0.5"
+# Just the Service trait, for the custom connector that dials through the
+# macOS SOCKS agent. The SOCKS5 client is dip's own, in proxy/dialer.rs: one
+# CONNECT with no authentication is all of the protocol it needs.
 tower-service = "0.3"
 
 # DB migration
 sqlx = { version = "0.9", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls", "time", "rust_decimal", "json"] }
 rust_decimal = "1"
-futures = "0.3"
+# Only TryStreamExt::try_next over sqlx's row stream; sqlx already builds
+# futures-util, so this adds nothing (the `futures` facade pulled an executor).
+futures-util = { version = "0.3", default-features = false }
 
 # Template embedding
 include_dir = "0.7"

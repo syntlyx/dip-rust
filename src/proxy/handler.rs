@@ -205,6 +205,9 @@ fn proxy_error_hint(detail: &str, upstream: &str) -> Option<String> {
     if lower.contains("no route to host")
         || lower.contains("network is unreachable")
         || lower.contains("host is down")
+        // The same two failures in a SOCKS5 agent's words (RFC 1928 replies 3 and 4).
+        || lower.contains("network unreachable")
+        || lower.contains("host unreachable")
     {
         return Some(format!(
             "cannot reach {upstream}; the route may point at a stale container IP, so try `dip proxy sync` or restart the project"
@@ -286,6 +289,32 @@ mod tests {
             format_error_chain(&err),
             "client error (Connect): tcp connect error: Connection refused (os error 61)"
         );
+    }
+
+    #[test]
+    fn proxy_error_hint_blames_the_agent_only_for_its_own_failures() {
+        // What dialer.rs produces when the agent itself fails...
+        let hint = proxy_error_hint(
+            "via SOCKS agent 127.0.0.1:1080: Proxy server unreachable: Connection refused (os error 61)",
+            "172.18.0.5:80",
+        )
+        .unwrap();
+        assert!(hint.contains("whalet status"), "{hint}");
+
+        // ...and when the agent merely relays that the container said no.
+        let hint = proxy_error_hint(
+            "Connection refused (through SOCKS5 at 127.0.0.1:1080)",
+            "172.18.0.5:80",
+        )
+        .unwrap();
+        assert!(hint.contains("upstream refused TCP connection"), "{hint}");
+
+        let hint = proxy_error_hint(
+            "Host unreachable (through SOCKS5 at 127.0.0.1:1080)",
+            "172.18.0.5:80",
+        )
+        .unwrap();
+        assert!(hint.contains("stale container IP"), "{hint}");
     }
 
     #[test]

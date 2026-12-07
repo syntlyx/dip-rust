@@ -18,6 +18,14 @@ use super::{PooledClient, Routes};
 pub async fn run(config: ProxyConfig) -> Result<()> {
     // Explicitly install ring as the TLS crypto provider.
     // Without this, rustls panics when both ring and aws-lc-rs are present.
+    //
+    // rustls 0.23.48 deprecates this constructor because ring has no
+    // post-quantum key exchange. That protects recorded traffic from a future
+    // quantum attacker — not a threat for loopback connections to a dev
+    // proxy — while the alternative, aws-lc-rs, is a C library the musl
+    // release builds would have to cross-compile. Revisit if rustls drops
+    // the ring provider outright.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let tls_acceptor = make_tls_acceptor()?;
@@ -196,7 +204,7 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
 // ─── TLS ─────────────────────────────────────────────────────────────────────
 
 fn make_tls_acceptor() -> Result<TlsAcceptor> {
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
     let cert_path = super::certs::srv_cert_path();
     let key_path = super::certs::srv_key_path();

@@ -7,7 +7,7 @@
 
 use crate::utils::style::Stylize;
 use anyhow::Result;
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use rust_decimal::Decimal;
 use sqlx::Row;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlSslMode};
