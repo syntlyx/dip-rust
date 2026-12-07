@@ -1,10 +1,11 @@
-FROM php:8.4-fpm-alpine
+FROM php:8.5-fpm-alpine
 
+# OPcache is compiled into PHP since 8.5: there is no extension to install.
 RUN apk add --no-cache \
     bash curl git zip unzip postgresql-dev \
     libpng-dev libavif-dev libwebp-dev libjpeg-turbo-dev freetype-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg --with-avif --with-webp \
-    && docker-php-ext-install pdo pdo_mysql pdo_pgsql opcache gd
+    && docker-php-ext-install pdo pdo_mysql pdo_pgsql gd
 
 # Composer
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer

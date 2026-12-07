@@ -2,13 +2,6 @@
 set -e
 
 configure_pnpm_install() {
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
-
   if ! grep -q '^allowBuilds:' pnpm-workspace.yaml; then
     cat >>pnpm-workspace.yaml <<'YAML'
 

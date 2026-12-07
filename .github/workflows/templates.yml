@@ -1,0 +1,54 @@
+name: Templates
+
+# Runs when a template changes, and by hand ("Run workflow") before a release:
+# the templates install whatever their ecosystems released since — a new pnpm
+# major, a starter whose config file changed shape — which no diff here shows.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/templates/**"
+      - "scripts/template-smoke-test.sh"
+      - ".github/workflows/templates.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "src/templates/**"
+      - "scripts/template-smoke-test.sh"
+      - ".github/workflows/templates.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  smoke:
+    name: Template smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-integration-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: linux-integration-
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: Check the daemon is up
+        run: docker version
+
+      # Scaffolds every template with `dip init`, starts it, asks for its front
+      # page through the proxy and checks that every service is still running.
+      - name: Smoke test
+        run: ./scripts/template-smoke-test.sh

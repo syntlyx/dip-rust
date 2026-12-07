@@ -141,6 +141,11 @@ pub fn shared() -> &'static Dir<'static> {
     &SHARED
 }
 
+/// The names of all templates, in menu order.
+pub fn names() -> Vec<&'static str> {
+    TEMPLATES.iter().map(|t| t.name).collect()
+}
+
 pub fn find(name: &str) -> anyhow::Result<&'static TemplateMeta> {
     TEMPLATES.iter().find(|t| t.name == name).ok_or_else(|| {
         let available: Vec<&str> = TEMPLATES.iter().map(|t| t.name).collect();
@@ -150,4 +155,70 @@ pub fn find(name: &str) -> anyhow::Result<&'static TemplateMeta> {
             available.join(", ")
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One file of every template that has it, with the template's name.
+    fn each(file: &str) -> Vec<(&'static str, &'static str)> {
+        TEMPLATES
+            .iter()
+            .filter_map(|t| Some((t.name, t.dir.get_file(file)?.contents_utf8()?)))
+            .collect()
+    }
+
+    #[test]
+    fn every_template_is_found_by_its_name() {
+        for name in names() {
+            assert_eq!(find(name).unwrap().name, name);
+        }
+        assert!(find("no-such-template").is_err());
+    }
+
+    /// A data volume written by one major version of a database cannot be
+    /// read by the next. `postgres:alpine` followed the newest release, and a
+    /// project's database refused to start after `docker pull`.
+    #[test]
+    fn images_that_keep_data_name_their_major_version() {
+        let stateful = ["postgres", "mysql", "mariadb", "valkey/valkey", "redis"];
+        let mut seen = 0;
+        for (template, compose) in each("docker-compose.yml") {
+            for line in compose.lines() {
+                let Some(image) = line.trim().strip_prefix("image:") else {
+                    continue;
+                };
+                let image = image.trim();
+                let (repository, tag) = image.rsplit_once(':').unwrap_or((image, ""));
+                if !stateful.contains(&repository) {
+                    continue;
+                }
+                seen += 1;
+                assert!(
+                    tag.starts_with(|c: char| c.is_ascii_digit()),
+                    "{template}: `{image}` follows whatever is newest — name the major version"
+                );
+            }
+        }
+        assert!(seen > 10, "found only {seen} database images to check");
+    }
+
+    /// pnpm 12 turned a setting the entrypoints wrote into an error, and every
+    /// image built from `pnpm@latest` got pnpm 12 the day it was released.
+    #[test]
+    fn pnpm_is_installed_by_major_version() {
+        let mut seen = 0;
+        for (template, dockerfile) in each("Dockerfile") {
+            for line in dockerfile.lines().filter(|l| l.contains("pnpm")) {
+                seen += 1;
+                assert!(
+                    !line.contains("pnpm@latest ") && !line.trim_end().ends_with("install -g pnpm"),
+                    "{template}: `{}` installs whatever pnpm is newest",
+                    line.trim()
+                );
+            }
+        }
+        assert!(seen > 5, "found only {seen} pnpm lines to check");
+    }
 }

@@ -12,7 +12,7 @@ if [ ! -f "/var/www/html/composer.json" ]; then
   # Add drush as a project dependency
   composer --working-dir=/tmp/drupal require drush/drush --no-interaction
 
-  cp -r /tmp/drupal/. /var/www/html/
+  cp -R /tmp/drupal/. /var/www/html/
   echo "[entrypoint] Scaffold done."
 fi
 

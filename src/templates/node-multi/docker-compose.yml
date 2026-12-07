@@ -62,7 +62,7 @@ services:
     command: pnpm dev:worker
 
   postgres-default:
-    image: postgres:alpine
+    image: postgres:19-alpine
     ports:
       - "5432:${POSTGRES_DEFAULT_PORT}"
     volumes:

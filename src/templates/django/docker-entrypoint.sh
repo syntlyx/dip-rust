@@ -7,11 +7,13 @@ set -e
 if [ ! -f "/app/manage.py" ]; then
   echo "[entrypoint] No Django project found — scaffolding..."
 
-  pip install django psycopg2-binary redis celery django-environ --quiet
+  # celery[redis], not celery: the extra is what installs everything kombu's
+  # redis transport imports. Without it the worker dies on `import packaging`.
+  pip install django psycopg2-binary redis "celery[redis]" django-environ --quiet
 
   tmpdir=$(mktemp -d)
   django-admin startproject config "$tmpdir"
-  cp -r "$tmpdir/." /app/
+  cp -R "$tmpdir/." /app/
   rm -rf "$tmpdir"
 
   # Save requirements so subsequent starts skip reinstall
@@ -19,7 +21,7 @@ if [ ! -f "/app/manage.py" ]; then
 django
 psycopg2-binary
 redis
-celery
+celery[redis]
 django-environ
 EOF
 

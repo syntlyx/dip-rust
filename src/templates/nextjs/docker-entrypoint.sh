@@ -9,13 +9,6 @@ packages:
 YAML
   fi
 
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
-
   if ! grep -q '^allowBuilds:' pnpm-workspace.yaml; then
     cat >>pnpm-workspace.yaml <<'YAML'
 
@@ -52,8 +45,13 @@ if [ ! -f "/app/package.json" ]; then
   sed -i \
     "s|/\* config options here \*/|/* config options here */\n  allowedDevOrigins: [\"${DOMAIN}\"],|" \
     /tmp/project/next.config.ts
+  # The placeholder comment is the only anchor there is. Say so when a new
+  # starter has dropped it, rather than leave the dev server refusing the domain.
+  if ! grep -q allowedDevOrigins /tmp/project/next.config.ts; then
+    echo "[entrypoint] WARNING: could not add ${DOMAIN} to allowedDevOrigins in next.config.ts — add it by hand" >&2
+  fi
 
-  cp -r /tmp/project/. /app/
+  cp -R /tmp/project/. /app/
   echo "[entrypoint] Scaffold done."
 fi
 

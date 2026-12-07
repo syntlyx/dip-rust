@@ -6,5 +6,5 @@ set -e
 source "${DIP_DIR}/commands/utils/color.sh"
 
 msg "${YELLOW}[typeorm] $*${NOFORMAT}"
-dip exec app "node_modules/.bin/ts-node -r tsconfig-paths/register \
-  node_modules/typeorm/cli.js $*"
+dip exec app node_modules/.bin/ts-node -r tsconfig-paths/register \
+  node_modules/typeorm/cli.js "$@"

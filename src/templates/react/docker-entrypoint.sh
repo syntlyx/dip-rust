@@ -9,13 +9,6 @@ packages:
 YAML
   fi
 
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
-
   if ! grep -q '^allowBuilds:' pnpm-workspace.yaml; then
     cat >>pnpm-workspace.yaml <<'YAML'
 
@@ -35,11 +28,7 @@ if [ ! -f "/app/package.json" ]; then
     create-vite@latest project \
     --template react-ts
 
-  sed -i \
-    -e '/plugins: \[react()\],/a\  server: {\n    allowedHosts: true,\n  },' \
-    /tmp/project/vite.config.ts
-
-  cp -r /tmp/project/. /app/
+  cp -R /tmp/project/. /app/
   echo "[entrypoint] Scaffold done."
 fi
 

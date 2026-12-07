@@ -9,13 +9,6 @@ packages:
 YAML
   fi
 
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
-
   if ! grep -q '^allowBuilds:' pnpm-workspace.yaml; then
     cat >>pnpm-workspace.yaml <<'YAML'
 
@@ -38,7 +31,7 @@ if [ ! -f "/app/package.json" ]; then
     --skip-install \
     --strict
 
-  cp -r /tmp/project/. /app/
+  cp -R /tmp/project/. /app/
   echo "[entrypoint] Scaffold done."
 fi
 

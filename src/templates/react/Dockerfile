@@ -1,4 +1,4 @@
-FROM node:24-alpine
+FROM node:26-alpine
 
 ENV PNPM_HOME=/pnpm
 ENV COREPACK_HOME=/pnpm/corepack
@@ -7,7 +7,7 @@ ENV PATH="${PNPM_HOME}:${PATH}"
 
 RUN npm install -g corepack@latest \
   && corepack enable pnpm \
-  && corepack prepare pnpm@latest --activate \
+  && corepack prepare pnpm@latest-12 --activate \
   && mkdir -p "${PNPM_HOME}" "${COREPACK_HOME}" "${PNPM_STORE_DIR}" /app \
   && chown -R node:node "${PNPM_HOME}" /app
 

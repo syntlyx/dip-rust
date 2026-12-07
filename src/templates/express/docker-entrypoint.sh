@@ -8,13 +8,6 @@ packages:
   - "."
 YAML
   fi
-
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
 }
 
 # Scaffold a minimal Express project if nothing is mounted yet

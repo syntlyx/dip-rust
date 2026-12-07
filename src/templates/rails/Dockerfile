@@ -1,10 +1,10 @@
-FROM ruby:3.4-alpine
+FROM ruby:4.0-alpine
 
 RUN apk add --no-cache \
     bash curl git build-base wget \
     postgresql-dev nodejs npm yaml-dev
 
-RUN npm install -g pnpm
+RUN npm install -g pnpm@12
 
 WORKDIR /app
 

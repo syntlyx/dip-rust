@@ -9,13 +9,6 @@ packages:
 YAML
   fi
 
-  if ! grep -q '^confirmModulesPurge:' pnpm-workspace.yaml; then
-    cat >>pnpm-workspace.yaml <<'YAML'
-
-confirmModulesPurge: false
-YAML
-  fi
-
   if ! grep -q '^allowBuilds:' pnpm-workspace.yaml; then
     cat >>pnpm-workspace.yaml <<'YAML'
 
@@ -38,12 +31,7 @@ if [ ! -f "/app/package.json" ]; then
     --no-add-ons \
     --no-install
 
-  sed -i \
-    -e 's/plugins: \[sveltekit()\]/plugins: [sveltekit()],/' \
-    -e '/plugins: \[sveltekit()\],/a\  server: {\n    allowedHosts: true,\n  },' \
-    /tmp/project/vite.config.ts
-
-  cp -r /tmp/project/. /app/
+  cp -R /tmp/project/. /app/
   echo "[entrypoint] Scaffold done."
 fi
 

@@ -14,7 +14,7 @@ services:
         condition: service_healthy
 
   db:
-    image: postgres:alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -30,7 +30,7 @@ services:
       retries: 10
 
   valkey:
-    image: valkey/valkey:alpine
+    image: valkey/valkey:9-alpine
     volumes:
       - valkey_data:/data
     healthcheck:

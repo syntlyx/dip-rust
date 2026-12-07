@@ -6,5 +6,10 @@ services:
       - /app/node_modules
     env_file:
       - ${ENV_FILE}
+    environment:
+      # Vite answers only for hosts it knows. This adds the project's domain
+      # without editing vite.config.ts, whose shape changes between releases
+      # of the starter.
+      __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: ${DOMAIN}
     labels:
       dip.host: "${DOMAIN}:5173"

@@ -1,6 +1,9 @@
-FROM node:24-alpine
+FROM node:26-alpine
+
 WORKDIR /app
-COPY package*.json ./
-RUN npm ci
-COPY . .
+
+COPY docker-entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["entrypoint.sh"]
 CMD ["node", "index.js"]

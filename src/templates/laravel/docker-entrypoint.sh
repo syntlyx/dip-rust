@@ -9,7 +9,7 @@ if [ ! -f "/var/www/html/artisan" ]; then
     --prefer-dist \
     --no-interaction
 
-  cp -r /tmp/laravel/. /var/www/html/
+  cp -R /tmp/laravel/. /var/www/html/
   echo "[entrypoint] Scaffold done."
 fi
 
