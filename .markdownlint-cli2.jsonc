@@ -1,0 +1,47 @@
+// markdownlint-cli2 config. The rules mirror `lsp.markdownlint.settings` in `.zed/settings.json`,
+// which encode `.claude/rules/style-guide-markdown.md`. Keep the three in sync.
+// Check: npx markdownlint-cli2 "**/*.md"
+{
+  "config": {
+    "MD003": { "style": "atx" },
+    "MD004": { "style": "dash" },
+    "MD013": {
+      "headings": true,
+      "code_blocks": true,
+      "code_block_line_length": 120,
+      "heading_line_length": 80,
+      "line_length": 0,
+      "strict": false,
+      "stern": false,
+      "tables": true
+    },
+    "MD022": {
+      "include_front_matter": true,
+      "lines_above": 1,
+      "lines_below": 1
+    },
+    "MD024": { "siblings_only": true },
+    "MD025": {
+      "front_matter_title": "",
+      "level": 1
+    },
+    "MD032": false,
+    "MD033": false,
+    "MD034": false,
+    "MD041": {
+      "front_matter_title": "",
+      "allow_preamble": false,
+      "level": 1
+    },
+    "MD046": { "style": "fenced" },
+    "MD048": { "style": "backtick" },
+    "MD049": { "style": "asterisk" },
+    "MD050": { "style": "asterisk" },
+    "MD055": { "style": "leading_and_trailing" },
+    "MD060": {
+      "aligned_delimiter": false,
+      "style": "compact"
+    }
+  },
+  "ignores": ["**/target/**"]
+}

@@ -1,43 +1,109 @@
+// Zed settings for dip. Saving formats Rust, Markdown, shell and Dockerfiles the way CI checks
+// them, and leaves the formatting of other files alone.
 {
+  "format_on_save": "off",
+  "ensure_final_newline_on_save": true,
+  "remove_trailing_whitespace_on_save": true,
   "languages": {
     "Rust": {
+      // rustfmt through rust-analyzer, with this repository's toolchain and rustfmt.toml.
       "format_on_save": "on",
       "formatter": "language_server",
+      "preferred_line_length": 100,
+      "wrap_guides": [100]
     },
     "Markdown": {
+      // One paragraph is one line (.claude/rules/style-guide-markdown.md), so the editor wraps
+      // softly and markdownlint does the formatting. Prettier would hard-wrap, so it stays out.
+      "tab_size": 2,
+      "preferred_line_length": 140,
       "format_on_save": "on",
+      "soft_wrap": "bounded",
+      "allow_rewrap": "anywhere",
+      "show_whitespaces": "selection",
+      "colorize_brackets": false,
+      "use_on_type_format": false,
+      "completions": { "words": "disabled" },
+      "prettier": { "allowed": false }
     },
     "Shell Script": {
+      // The templates in src/templates are shell, and CI runs shellcheck over them.
       "format_on_save": "on",
       "formatter": {
         "external": {
           "command": "shfmt",
-          "arguments": ["--filename", "{buffer_path}", "--indent", "2"],
-        },
-      },
+          "arguments": ["--filename", "{buffer_path}", "--indent", "2"]
+        }
+      }
     },
     "Dockerfile": {
-      "format_on_save": "on",
-    },
+      "format_on_save": "on"
+    }
   },
   "lsp": {
     "rust-analyzer": {
       "initialization_options": {
-        "check": {
-          "command": "clippy",
-        },
+        // Clippy with all features, as CI runs it.
         "cargo": {
-          "features": "all",
+          "features": "all"
         },
-        "inlayHints": {
-          "parameterHints": { "enable": false },
-          "typeHints": { "enable": true },
-          "chainingHints": { "enable": true },
-        },
-        "procMacro": {
-          "enable": true,
-        },
-      },
+        "check": {
+          "command": "clippy"
+        }
+      }
     },
-  },
+    // The same rules as .markdownlint-cli2.jsonc, which is what `npx markdownlint-cli2` and CI
+    // read. Keep the two in sync.
+    "markdownlint": {
+      "settings": {
+        "MD003": { "style": "atx" },
+        "MD004": { "style": "dash" },
+        "MD013": {
+          "headings": true,
+          "code_blocks": true,
+          "code_block_line_length": 120,
+          "heading_line_length": 80,
+          "line_length": 0,
+          "strict": false,
+          "stern": false,
+          "tables": true
+        },
+        "MD022": {
+          "include_front_matter": true,
+          "lines_above": 1,
+          "lines_below": 1
+        },
+        "MD024": { "siblings_only": true },
+        "MD025": {
+          "front_matter_title": "",
+          "level": 1
+        },
+        "MD032": false,
+        "MD033": false,
+        "MD034": false,
+        "MD041": {
+          "front_matter_title": "",
+          "allow_preamble": false,
+          "level": 1
+        },
+        "MD046": { "style": "fenced" },
+        "MD048": { "style": "backtick" },
+        "MD049": { "style": "asterisk" },
+        "MD050": { "style": "asterisk" },
+        "MD055": { "style": "leading_and_trailing" },
+        "MD060": {
+          "aligned_delimiter": false,
+          "style": "compact"
+        }
+      }
+    },
+    "orthra": {
+      "initialization_options": {
+        "languages": ["en-US"],
+        "context": {
+          "rank": true
+        }
+      }
+    }
+  }
 }

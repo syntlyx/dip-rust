@@ -92,6 +92,17 @@ jobs:
       - name: Integration tests
         run: ./scripts/integration-test.sh target/release/dip
 
+  lint-docs:
+    name: Lint Markdown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      # The rules the editor applies on save (.markdownlint-cli2.jsonc), at a pinned version.
+      # Node is already on the runner for actions/checkout.
+      - name: markdownlint
+        run: npx --yes markdownlint-cli2@0.24.2 "**/*.md"
+
   lint-templates:
     name: Lint template scripts
     runs-on: ubuntu-latest
