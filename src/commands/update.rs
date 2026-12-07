@@ -15,23 +15,8 @@ pub fn run(force: bool, no_color: bool) -> Result<()> {
     out.info(&format!("Current version: v{current_version}"));
     out.info("Checking latest release...");
 
-    // GitHub API: latest release
-    let api_url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
-        config::REPO_OWNER,
-        config::REPO_NAME,
-    );
-
-    let api_resp = curl_get(&api_url)?;
-    let json: serde_json::Value = serde_json::from_str(&api_resp)
-        .map_err(|e| anyhow::anyhow!("Failed to parse GitHub API response: {e}"))?;
-
-    let latest_version = json["tag_name"]
-        .as_str()
-        .ok_or_else(|| {
-            anyhow::anyhow!("No tag_name in GitHub response — is this a public repo with releases?")
-        })?
-        .trim_start_matches('v');
+    let json = latest_release()?;
+    let latest_version = version_of(&json)?;
 
     match compare_versions(latest_version, current_version) {
         Some(Ordering::Equal) if !force => {
@@ -95,6 +80,29 @@ pub fn run(force: bool, no_color: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The latest release, as GitHub's API describes it. Pre-releases are not
+/// "latest".
+pub(crate) fn latest_release() -> Result<serde_json::Value> {
+    let api_url = format!(
+        "https://api.github.com/repos/{}/{}/releases/latest",
+        config::REPO_OWNER,
+        config::REPO_NAME,
+    );
+    let api_resp = curl_get(&api_url)?;
+    serde_json::from_str(&api_resp)
+        .map_err(|e| anyhow::anyhow!("Failed to parse GitHub API response: {e}"))
+}
+
+/// A release's version, without the tag's `v`.
+pub(crate) fn version_of(release: &serde_json::Value) -> Result<&str> {
+    Ok(release["tag_name"]
+        .as_str()
+        .ok_or_else(|| {
+            anyhow::anyhow!("No tag_name in GitHub response — is this a public repo with releases?")
+        })?
+        .trim_start_matches('v'))
 }
 
 /// The name of the release asset that lists the others' SHA-256 checksums,
@@ -244,7 +252,7 @@ fn has_bind_capability(exe: &std::path::Path) -> bool {
 ///
 /// `None` when either is not of that form: the caller then goes by "is it
 /// different", as before.
-fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+pub(crate) fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
     let (a_core, a_pre) = split_version(a)?;
     let (b_core, b_pre) = split_version(b)?;
     Some(a_core.cmp(&b_core).then_with(|| match (a_pre, b_pre) {
@@ -309,10 +317,15 @@ fn detect_target() -> Result<String> {
     Ok(target.to_string())
 }
 
+/// A small document: an API answer or the checksum list. Thirty seconds is
+/// long for either, and keeps a check made in the background from hanging on
+/// a network that swallows packets.
 fn curl_get(url: &str) -> Result<String> {
     let out = std::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--max-time",
+            "30",
             "--user-agent",
             concat!("dip/", env!("CARGO_PKG_VERSION")),
             url,

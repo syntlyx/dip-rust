@@ -10,6 +10,7 @@ mod proxy;
 mod runtime;
 mod templates;
 mod tunnel;
+mod update_check;
 mod utils;
 
 use crate::utils::style::Stylize;
@@ -35,6 +36,8 @@ fn main() {
     let cli = Cli::parse();
     let v = cli.verbose;
     let nc = cli.no_color;
+
+    let update_check = update_check::begin(&cli.command);
 
     let result = match cli.command {
         Commands::Init { template } => commands::init::run(template.as_deref(), nc),
@@ -217,10 +220,20 @@ fn main() {
         // System
         Commands::Prune { volumes, all } => commands::prune::run(volumes, all, nc),
         Commands::Update { force } => commands::update::run(force, nc),
+        Commands::UpdateCheck => update_check::run_check(),
     };
 
-    if let Err(e) = result {
-        eprintln!("{} {e}", "✗".red());
+    let failed = match result {
+        Ok(()) => false,
+        Err(e) => {
+            eprintln!("{} {e}", "✗".red());
+            true
+        }
+    };
+    if let Some(check) = update_check {
+        check.finish();
+    }
+    if failed {
         std::process::exit(1);
     }
 }

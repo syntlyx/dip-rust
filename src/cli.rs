@@ -304,6 +304,10 @@ pub enum Commands {
         #[arg(long, short)]
         force: bool,
     },
+    /// Look up the latest release and remember it (run in the background,
+    /// once a day, by other commands — see `update_check`)
+    #[command(hide = true, name = "__update-check")]
+    UpdateCheck,
 }
 
 #[cfg(target_os = "macos")]

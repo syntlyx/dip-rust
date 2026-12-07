@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **dip says when a newer release is out.** Once a day a command starts a check in the background — `dip __update-check`, which asks GitHub for the latest release and writes it to `~/.cache/dip/update-check.json` — and the commands after it, which never wait on the network, end with one line naming the release and `dip update`. The same release is mentioned at most once a day, only when stderr is a terminal and `CI` is unset, never by `dip root`, `dip completions` or the proxy daemon, and not to a build ahead of the release. `DIP_NO_UPDATE_CHECK=1` turns it off.
+
 ### Fixed
 
 - **A container on more than one network got a route nothing could reach.** The proxy's event watcher asked Docker for the container's addresses and got one per network with nothing between them, so `172.18.0.5` and `172.19.0.3` became the upstream `172.18.0.5172.19.0.3:80`. It now takes the first address — the one `dip proxy sync` settles on too.

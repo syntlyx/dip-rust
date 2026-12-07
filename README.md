@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/syntlyx/dip-rust/main/install.sh | 
 curl -fsSL https://raw.githubusercontent.com/syntlyx/dip-rust/main/install.sh | bash -s -- --uninstall
 ```
 
-Once installed, `dip update` replaces the binary with the latest release.
+Once installed, `dip update` replaces the binary with the latest release. dip looks for one once a day, in the background, and when it finds one says so after a command: one line on stderr, at most once a day for the same release, and only in a terminal — never in a pipe or under `CI`. `DIP_NO_UPDATE_CHECK=1` turns the check off.
 
 ## Quick Start
 
