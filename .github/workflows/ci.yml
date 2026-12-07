@@ -20,10 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # Reads rust-toolchain.toml, so the compiler version lives in one place.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
 
       - name: Cache cargo
         uses: actions/cache@v5.0.4
@@ -64,8 +63,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
 
       - name: Cache cargo
         uses: actions/cache@v5.0.4

@@ -28,10 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # Reads rust-toolchain.toml, so releases build with the compiler CI tests.
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
 
       - name: Install cargo-zigbuild + zig (Linux musl)
         if: runner.os == 'Linux'
