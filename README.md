@@ -72,6 +72,8 @@ Compose, hooks and project scripts all run with the same environment: the shell'
 | `ENV_FILE` | Absolute path of `.dip/.env`. |
 | `HOST_UID`, `HOST_GID` | The current user's IDs on Linux, so files written through a bind mount keep their owner. `1000` on macOS, where the VM maps ownership itself. |
 
+`.dip/.env` is read the way Compose reads it, so both see the same values. `${VAR}` and `$VAR` are replaced by a variable from a line above or from the shell, and `${VAR:-default}`, `${VAR-default}`, `${VAR:+other}` and `${VAR:?message}` work as they do in a shell. Single quotes keep a value as written; double quotes understand `\n`, `\t`, `\"` and `\\`. A `#` after a space starts a comment, and `$$` is a literal `$`.
+
 ## Templates
 
 `dip init --template <name>` scaffolds one of these; without `--template` it shows the list and asks.
@@ -98,6 +100,8 @@ Compose, hooks and project scripts all run with the same environment: the shell'
 
 Every template is a shared base — an nginx container serving the project root, a `pre-start` hook and an example command — overlaid with the stack's own Compose file, Dockerfile, hooks and commands. Choosing no template gives the base alone.
 
+Database images are pinned to a major version (`postgres:19-alpine`, `mysql:8.4`, `valkey/valkey:9-alpine`), because a data volume written by one major is not readable by the next. Raising that number in a project is a migration, not an edit: dump with `dip db dump` first, or run the database's own upgrade tool.
+
 ## Commands
 
 Every command takes `-v`/`--verbose` and `--no-color`. dip writes what a command was asked to produce to stdout and its own progress messages, warnings and errors to stderr, so output can be piped or redirected without picking up noise. Colors appear only when stdout is a terminal; `NO_COLOR` turns them off, and `CLICOLOR_FORCE` or `FORCE_COLOR` keeps them through a pipe.
@@ -121,7 +125,7 @@ Every command takes `-v`/`--verbose` and `--no-color`. dip writes what a command
 | Command | What it does |
 | --- | --- |
 | `dip status` | State of each service. `--watch` refreshes every `--interval` seconds; `--format json` is for scripts. Alias: `dip ps`. |
-| `dip logs [service]` | Follow logs. Narrow them with `--since 1h`, `--grep <text>`, `--errors`, `--warn`, `--sql`, `--http` or `--slow`. |
+| `dip logs [service]` | Follow logs. Narrow them with `--since 1h`, `--grep <text>`, `--errors`, `--warn`, `--sql`, `--http` or `--slow`. The category flags add up, and `--grep` narrows what they let through. |
 | `dip stats [service]` | CPU, memory and I/O per container. |
 | `dip top [service]` | Processes running inside the containers. |
 | `dip health` | Run the health checks of every service. |
@@ -149,7 +153,7 @@ Both commands exit with the exit code of what they ran, and `dip exec` works in 
 
 ### Project Scripts
 
-An executable file in `.dip/commands/` is a project command. `dip run` lists them and `dip run <name> [args]` runs one on the host, with the project environment. The templates ship wrappers such as `migrate`, `pnpm` and `artisan` that call `dip exec` with the right service, so the usual tool names work without installing anything on the host:
+An executable file in `.dip/commands/` is a project command. `dip run` lists them and `dip run <name> [args]` runs one on the host, with the project environment. Everything after the name goes to the script as it was typed, options included — `dip run composer --help` shows Composer's help, not dip's. The templates ship wrappers such as `migrate`, `pnpm` and `artisan` that call `dip exec` with the right service, so the usual tool names work without installing anything on the host:
 
 ```bash
 dip run
@@ -159,7 +163,7 @@ dip run pnpm install
 
 A comment of the form `# Description: Run pending database migrations` near the top of a script becomes its description in the list.
 
-After upgrading dip, `dip update-commands` brings the scaffolded scripts up to date with the embedded templates. Missing scripts are added, outdated ones are replaced with the previous version saved under `.dip/commands.bak/`, and scripts you wrote yourself are left alone. `--dry-run` shows what would change.
+After upgrading dip, `dip update-commands` brings the scaffolded scripts up to date with the embedded templates. Missing scripts are added, outdated ones are replaced with the previous version saved under `.dip/commands.bak/` — numbered when an earlier backup is already there — and scripts you wrote yourself are left alone. `--dry-run` shows what would change. `dip init` records the template in `.dip/.template`; `dip update-commands none` updates the shared scripts only.
 
 ### Environment and Diagnostics
 
@@ -181,11 +185,11 @@ After upgrading dip, `dip update-commands` brings the scaffolded scripts up to d
 | `dip open [service]` | Open the project's domain in the browser. |
 | `dip share` | Give the project a temporary public URL — see [Sharing](#sharing). |
 | `dip completions <shell>` | Generate shell completions — see [Shell Integration](#shell-integration). |
-| `dip update [--force]` | Update dip to the latest release. |
+| `dip update [--force]` | Update dip to the latest release. The download is checked against the release's `SHA256SUMS` before it replaces the binary; a release without one is not installed. |
 
 ## Hooks
 
-Hooks are executable files in `.dip/hooks/`. They run when the whole stack is started or stopped — not when a single service is.
+Hooks are executable files in `.dip/hooks/`. They run when the whole stack is started or stopped, which includes `dip reset` and a `dip remove` of the whole project. Starting or restarting a single service runs `pre-start` alone, because the variables it exports are part of the environment Compose needs either way.
 
 | Hook | Runs | If it fails |
 | --- | --- | --- |
@@ -194,7 +198,7 @@ Hooks are executable files in `.dip/hooks/`. They run when the whole stack is st
 | `pre-stop` | Before the containers stop | A warning is printed |
 | `post-stop` | After the containers stop | A warning is printed |
 
-`pre-start` can add to the project environment: every `KEY=VALUE` or `export KEY=VALUE` line it prints becomes a variable for Compose. This is how short-lived credentials reach the containers without being written to a file:
+`pre-start` can add to the project environment: every `KEY=VALUE` or `export KEY=VALUE` line it prints becomes a variable for Compose. A hook is finished when it exits — a tunnel or watcher it leaves running in the background does not hold dip up. This is how short-lived credentials reach the containers without being written to a file:
 
 ```bash
 #!/usr/bin/env bash
@@ -232,7 +236,7 @@ services:
 
 The value is `domain:port`, where the port is the one the service listens on *inside* the container — 80 if left out. The proxy connects to the container's own address, so the port does not need to be published. Any number of `dip.host.<name>` labels can add further domains.
 
-Routes are registered by `dip start` and `dip restart` and removed by `dip stop`. While it runs, the daemon also follows Docker's container events, so routes keep up when containers restart on their own or come back with new addresses after the runtime restarts. The certificate is reissued whenever a domain it does not cover appears.
+Routes are registered by `dip start` and `dip restart` and removed by `dip stop`. While it runs, the daemon also follows Docker's container events, so routes keep up when containers restart on their own or come back with new addresses after the runtime restarts. The certificate is reissued whenever a domain it does not cover appears, and again when it is within 30 days of expiring.
 
 | Command | What it does |
 | --- | --- |
@@ -241,7 +245,7 @@ Routes are registered by `dip start` and `dip restart` and removed by `dip stop`
 | `dip proxy logs [-n <lines>]` | Follow the proxy log, starting with the last 50 lines or `-n`. |
 | `dip proxy routes` | List the routes. |
 | `dip proxy sync` | Read the labels of the project's running containers again. |
-| `dip proxy add <domain> <upstream>` | Add or change a route by hand. `*.my-app.test` matches any subdomain; an exact domain wins over a wildcard. |
+| `dip proxy add <domain> <upstream>` | Add or change a route by hand. `*.my-app.test` matches any subdomain; an exact domain wins over a wildcard. A route added this way stays until `dip proxy remove`: a container that claims the same domain neither replaces it nor takes it along when it stops. |
 | `dip proxy remove <domain>` | Remove a route. |
 | `dip proxy config` | Show the DNS settings. `--tld test,local` and `--dns-port 5381` change them. |
 
@@ -262,7 +266,7 @@ With a runtime that offers neither, publish the service's port and point a route
 
 ## Databases
 
-A `dip.db` label tells dip which service is a database and which kind — `postgres` or `mysql`:
+A `dip.db` label tells dip which service is a database and which kind — `postgres`, `mysql` or `mariadb`:
 
 ```yaml
 services:
@@ -272,19 +276,27 @@ services:
       dip.db: postgres
 ```
 
-The credentials are read from the running container's environment, so there is nothing to configure twice. When a project has more than one database, `--service <name>` picks one.
+The credentials are read from the running container's environment, so there is nothing to configure twice. When a project has more than one database, `--service <name>` picks one. MariaDB is handled as a MySQL: its `MARIADB_*` variables are read as well, and from MariaDB 11 on, whose images no longer ship `mysql` and `mysqldump`, dip runs `mariadb` and `mariadb-dump` instead.
 
 | Command | What it does |
 | --- | --- |
 | `dip db list` | List the database services found. `--format json` is for scripts. |
-| `dip db console` | Open `psql` or `mysql` in the container. |
+| `dip db console` | Open `psql`, `mysql` or `mariadb` in the container. |
 | `dip db dump <file>` | Write a SQL dump to a file on the host. A name ending in `.gz` compresses it. |
-| `dip db import <file>` | Load a SQL dump, plain or gzipped. |
+| `dip db import <file>` | Load a SQL dump, plain or gzipped. Fails if the database reports an error. |
 | `dip db migrate --from <service> --to <service>` | Copy a database from MySQL to PostgreSQL, or the other way. |
+
+`dip db dump` writes beside its target and moves the file into place only when the dump program succeeds, so a failed dump leaves the previous file as it was. A PostgreSQL dump is made with `--clean --if-exists`: importing it replaces the tables it contains instead of colliding with them.
 
 `dip db import` reads the format from the file's contents, not its name, so a gzipped dump called `backup.sql` still loads. Whatever it cannot stream into the database client is refused before anything reaches the database, with the command that unpacks it: `tar`, `tar.gz` and `zip` archives, `zstd`, `bzip2`, `xz` and `lz4` compression, and `pg_dump`'s custom format.
 
-`dip db migrate` takes the names of two services, one of each kind. From MySQL to PostgreSQL it copies tables, primary keys, data, indexes and foreign keys, and moves each sequence past the rows it copied. From PostgreSQL to MySQL it copies tables, primary keys and data; indexes and foreign keys have to be recreated by hand. `--tables users,orders` limits either direction to some tables. The target tables are emptied first. Rows are streamed in batches, so memory use does not grow with the size of the database.
+`dip db migrate` takes the names of two services, one of each kind. From MySQL to PostgreSQL it copies tables, primary keys, column defaults, data, indexes and foreign keys — composite keys and their `ON UPDATE` and `ON DELETE` rules included — and moves each sequence past the rows it copied. From PostgreSQL to MySQL it copies tables, primary keys, column defaults, identity columns, data, indexes and foreign keys, composite keys and their rules included. `--tables users,orders` limits either direction to some tables. Rows are streamed in batches, so memory use does not grow with the size of the database.
+
+The tables being migrated are emptied in the target first — those and no others, so a migration can be run again. If a table outside the selection references one of them, PostgreSQL refuses to empty it and dip stops with that explanation rather than cascading into the other table.
+
+A value the target cannot hold stops the migration, naming the table and the column; it is never replaced by `NULL`. That covers a `BIGINT UNSIGNED` beyond PostgreSQL's `BIGINT`, a MySQL `TIME` used as a duration, and `NaN` or `infinity` on the way to MySQL. The one exception is MySQL's zero date, `0000-00-00`, which PostgreSQL does not have: it becomes `NULL`, the column gives up `NOT NULL` if it had it, and the run says how many there were.
+
+Whatever else does not arrive as it was is a warning, shown when it happens, and a run with warnings ends with `Finished with N warning(s)` where a clean one says `Done`. Warnings cover FULLTEXT and SPATIAL indexes, indexes on expressions, defaults that are expressions other than the current time, `ON UPDATE CURRENT_TIMESTAMP`, and any index or foreign key the target refuses — and from PostgreSQL partial indexes, GIN, GiST and other non-btree indexes, `INCLUDE` columns and `ON … SET DEFAULT`, which MySQL has no form for. A run with warnings exits with status 2, a failed one with 1. A few things change shape on the way: an index is named `<table>_<index>` in PostgreSQL, where index names are unique per schema and not per table; PostgreSQL arrays arrive in MySQL as JSON text; and in MySQL a long text column that is part of a key becomes `VARCHAR(255)`, while a plain index on one covers its first 191 characters.
 
 The migration connects to both containers from the host, which therefore has to reach their addresses — see [Reaching Containers on macOS](#reaching-containers-on-macos).
 
@@ -331,7 +343,9 @@ dip completions zsh
 
 This writes completions for `bash`, `zsh`, `fish`, `elvish` or `powershell` to `~/.config/dip/completions/` and prints the line that loads them; for bash and zsh it offers to add that line to the shell's startup file.
 
-For bash, zsh and fish the same file also makes project scripts available by name. Inside a project, every file in `.dip/commands/` becomes an alias for `dip run <name>`, so `migrate` runs `dip run migrate`; the aliases change as you move between projects and disappear outside one.
+For bash, zsh and fish the same file also makes project scripts available by name. Inside a project, every file in `.dip/commands/` becomes an alias for `dip run <name>`, so `migrate` runs `dip run migrate`; the aliases change as you move between projects and disappear outside one. A script only gets an alias if its name is made of letters, digits, `.`, `_` and `-` and is not a shell builtin or reserved word — a script called `test` or `cd` is still reachable as `dip run test`. An alias of your own with the same name comes back when you leave the project.
+
+The hook is part of the generated file, so after upgrading dip run `dip completions <shell>` again to refresh it.
 
 ## Sharing
 
@@ -341,7 +355,7 @@ dip share --service backend
 dip share --port 3000
 ```
 
-`dip share` opens a reverse SSH tunnel to [localhost.run](https://localhost.run) with the system's `ssh` client and prints a public HTTPS URL for the project. Nothing else has to be installed. Without options it shares the route of the project's main domain; `--service <name>` picks the route whose domain contains that name, and `--port` shares a port on `127.0.0.1` instead. Anyone with the URL can reach the service until you press `Ctrl+C`.
+`dip share` opens a reverse SSH tunnel to [localhost.run](https://localhost.run) with the system's `ssh` client and prints a public HTTPS URL for the project. Nothing else has to be installed. Without options it shares the route of the project's main domain; `--service <name>` picks the route of that Compose service — or, if no service has that name, the route whose domain contains it — and `--port` shares a port on `127.0.0.1` instead. Only this project's running containers are considered. A container is reached the way the proxy reaches it — through whalet's SOCKS agent when it runs, directly otherwise — via a relay on `127.0.0.1` that lasts as long as the tunnel. Anyone with the URL can reach the service until you press `Ctrl+C`.
 
 ## Development
 
@@ -353,9 +367,10 @@ cargo clippy --all-targets -- -D warnings
 cargo audit
 npx markdownlint-cli2 "**/*.md"
 scripts/integration-test.sh target/release/dip
+scripts/template-smoke-test.sh
 ```
 
-The compiler version is pinned in `rust-toolchain.toml`, and CI runs the same checks. The integration script exercises exec, TTY handling and exit codes against a real Docker daemon, in a throwaway project that it removes afterwards. Markdown follows `.claude/rules/style-guide-markdown.md`.
+The compiler version is pinned in `rust-toolchain.toml`, and CI runs the same checks. The template smoke test runs in CI when a template changes; run it by hand (the `Templates` workflow) before a release too, since templates also break when their ecosystems release something. The integration script exercises exec, TTY handling, exit codes and a database migration in both directions against a real Docker daemon, in throwaway projects that it removes afterwards. The smoke test scaffolds every template with `dip init`, starts it and asks for its front page through the proxy; it runs its own proxy on high ports from a temporary config directory, takes a while, and accepts template names to limit the run. Markdown follows `.claude/rules/style-guide-markdown.md`.
 
 ## License
 
