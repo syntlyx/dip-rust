@@ -58,6 +58,24 @@ is "a succeeding command exits 0" "$?" "0"
 "$DIP" exec app nosuchbinary >/dev/null 2>&1
 is "a missing binary exits 127" "$?" "127"
 
+echo "==> parallel runs keep their own exit codes"
+# `dip run phpcs & dip run phpstan &` is how checks get sped up; each has to
+# report its own command's status, through the script as well as through exec.
+mkdir -p .dip/commands
+cat > .dip/commands/check <<'SCRIPT'
+#!/bin/sh
+"$1" exec app sh -c "$2"
+SCRIPT
+chmod +x .dip/commands/check
+for i in 0 1 2 3 4 5 6 7; do
+  (
+    "$DIP" run check "$DIP" "sleep 0.$((7 - i)); exit $i" >/dev/null 2>&1
+    echo "$i:$?" > "$WORKDIR/parallel.$i"
+  ) &
+done
+wait
+is "eight at once report eight codes" "$(cat "$WORKDIR"/parallel.* | tr '\n' ' ')" "0:0 1:1 2:2 3:3 4:4 5:5 6:6 7:7 "
+
 echo "==> the command runs exactly once"
 # Regression: a broken pipe was read as "the API attempt failed", and the
 # fallback ran the command a second time.
