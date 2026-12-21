@@ -25,17 +25,9 @@ use super::{PooledClient, Routes};
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 pub async fn run(config: ProxyConfig) -> Result<()> {
-    // Explicitly install ring as the TLS crypto provider.
-    // Without this, rustls panics when both ring and aws-lc-rs are present.
-    //
-    // rustls 0.23.48 deprecates this constructor because ring has no
-    // post-quantum key exchange. That protects recorded traffic from a future
-    // quantum attacker — not a threat for loopback connections to a dev
-    // proxy — while the alternative, aws-lc-rs, is a C library the musl
-    // release builds would have to cross-compile. Revisit if rustls drops
-    // the ring provider outright.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Without an installed provider, rustls panics when both ring and
+    // aws-lc-rs are present.
+    let _ = crypto_provider().install_default();
 
     let tls_acceptor = make_tls_acceptor()?;
 
@@ -219,6 +211,19 @@ pub async fn run(config: ProxyConfig) -> Result<()> {
 
 // ─── TLS ─────────────────────────────────────────────────────────────────────
 
+/// ring, as the TLS crypto provider.
+///
+/// rustls 0.23.48 deprecates this constructor because ring has no
+/// post-quantum key exchange. That protects recorded traffic from a future
+/// quantum attacker — not a threat for loopback connections to a dev proxy —
+/// while the alternative, aws-lc-rs, is a C library the musl release builds
+/// would have to cross-compile. Revisit if rustls drops the ring provider
+/// outright.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn make_tls_acceptor() -> Result<TlsAcceptor> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
@@ -242,7 +247,9 @@ fn make_tls_acceptor() -> Result<TlsAcceptor> {
         )
     })?;
 
-    let mut tls_config = ServerConfig::builder()
+    let mut tls_config = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?;
