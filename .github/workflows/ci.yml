@@ -15,14 +15,14 @@ jobs:
     name: Check & Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       # Reads rust-toolchain.toml, so the compiler version lives in one place.
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
       - name: Cache cargo
-        uses: actions/cache@v5.0.4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -44,7 +44,7 @@ jobs:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
@@ -58,13 +58,13 @@ jobs:
     name: Integration (real daemon)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
       - name: Cache cargo
-        uses: actions/cache@v5.0.4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -93,18 +93,18 @@ jobs:
     name: Lint Markdown
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       # The rules the editor applies on save (.markdownlint-cli2.jsonc), at a pinned version.
       # Node is already on the runner for actions/checkout.
       - name: markdownlint
-        run: npx --yes markdownlint-cli2@0.24.2 "**/*.md"
+        run: npx --yes markdownlint-cli2@0.25.0 "**/*.md"
 
   lint-templates:
     name: Lint template scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@v7.0.1
 
       - name: shellcheck
         run: |
