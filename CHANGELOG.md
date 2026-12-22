@@ -10,6 +10,10 @@ Several project scripts can run at once, a project can say which dip it needs, a
 - **A project can say which dip it needs.** `.dip/min-version` holds a version such as `0.3.0`; an older dip refuses to work on the project and says to run `dip update`, rather than running its scripts with behaviour they do not expect. Releases up to 0.2.2 do not know the file and ignore it.
 - **`dip validate` warns about scripts that break their arguments.** `dip exec app "pnpm $*"` joins the arguments into one string, which the container's shell splits again at spaces, quotes and `*`. The warning names the file and line and shows the form that keeps them intact, `dip exec app pnpm "$@"`.
 
+### Fixed
+
+- **The `drupal` template did not start since Drupal 12 came out.** It installed the newest major, and no stable Drush supports 12 yet, so Composer refused and the `app` container exited. It now stays on Drupal 11. A project whose first start failed this way needs the same change in `.dip/docker-entrypoint.sh` (`"drupal/recommended-project:^11"`), then `dip build` and `dip start`.
+
 ### Changed
 
 - Every dependency is at its latest compatible version. This replaces serde 1.0.229, which was yanked.

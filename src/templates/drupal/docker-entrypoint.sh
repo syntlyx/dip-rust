@@ -5,7 +5,9 @@ set -e
 if [ ! -f "/var/www/html/composer.json" ]; then
   echo "[entrypoint] No Drupal project found — scaffolding Drupal 11..."
 
-  composer create-project drupal/recommended-project /tmp/drupal \
+  # Held at 11: no stable Drush installs with Drupal 12 yet, and without a
+  # constraint this takes whichever major is the newest.
+  composer create-project "drupal/recommended-project:^11" /tmp/drupal \
     --no-interaction \
     --prefer-dist
 
