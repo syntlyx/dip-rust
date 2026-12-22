@@ -5,6 +5,7 @@ use anyhow::Result;
 
 use crate::commands::compose_config::{self, BuildConfig};
 use crate::commands::ctx::Ctx;
+use crate::commands::script_check;
 use crate::project::ProjectConfig;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,8 @@ pub fn run(fix: bool, verbose: bool, no_color: bool) -> Result<()> {
 
         add_label_checks(service_name, &service.label_entries(), &mut checks);
     }
+
+    add_script_checks(project, &mut checks);
 
     let failures = checks.iter().filter(|c| c.level == Level::Fail).count();
     let warnings = checks.iter().filter(|c| c.level == Level::Warn).count();
@@ -563,6 +566,33 @@ fn add_label_checks(service_name: &str, labels: &[(String, String)], checks: &mu
                 Some("expected format: domain.test:80".to_string()),
             )),
         }
+    }
+}
+
+fn add_script_checks(project: &ProjectConfig, checks: &mut Vec<Check>) {
+    let scripts = script_check::check_dir(&project.dip_dir.join("commands"));
+    let before = checks.len();
+    for (path, findings) in &scripts {
+        let name = path.strip_prefix(&project.dip_dir).unwrap_or(path);
+        for finding in findings {
+            checks.push(Check::warn(
+                format!("{}:{}", name.display(), finding.line),
+                format!(
+                    "`{}` in `dip exec` breaks arguments with spaces, quotes or `*`",
+                    finding.expansion
+                ),
+                Some(
+                    "pass them one by one, outside any other quotes: dip exec app pnpm \"$@\""
+                        .to_string(),
+                ),
+            ));
+        }
+    }
+    if !scripts.is_empty() && checks.len() == before {
+        checks.push(Check::ok(
+            "commands",
+            format!("{} script(s) pass their arguments on intact", scripts.len()),
+        ));
     }
 }
 

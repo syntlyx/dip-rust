@@ -23,6 +23,7 @@ pub mod restart;
 pub mod root;
 pub mod run;
 pub mod run_parallel;
+pub mod script_check;
 pub mod share;
 pub mod shell;
 pub mod start;
