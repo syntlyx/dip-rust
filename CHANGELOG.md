@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-22
+
+Several project scripts can run at once, a project can say which dip it needs, and `dip validate` finds scripts that break the arguments they pass on.
 
 ### Added
 
