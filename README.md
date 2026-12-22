@@ -44,6 +44,7 @@ my-project/
 │   ├── default.env
 │   ├── .env
 │   ├── docker-compose.yml
+│   ├── min-version
 │   ├── hooks/
 │   │   ├── pre-start
 │   │   └── post-start
@@ -57,6 +58,7 @@ my-project/
 | `.dip/default.env` | The defaults everyone on the project shares. Committed. |
 | `.dip/.env` | The copy dip reads, where local changes go. Gitignored; created from `default.env` the first time a command runs. Must set `PROJECT_NAME`. |
 | `.dip/docker-compose.yml` | The Compose file every command hands to the runtime. |
+| `.dip/min-version` | Optional: the oldest dip the project works with, such as `0.3.0`. Committed. An older dip stops with a request to run `dip update`. Versions before 0.3.0 do not read the file. |
 | `.dip/hooks/` | Executable scripts run around start and stop — see [Hooks](#hooks). |
 | `.dip/commands/` | Executable project scripts, run with `dip run` — see [Project Scripts](#project-scripts). |
 
@@ -161,6 +163,14 @@ dip run migrate
 dip run pnpm install
 ```
 
+`dip run --parallel` runs several scripts at the same time. Every word after it is the name of a script, so the scripts get no arguments, and they have no terminal to ask questions on. Each one's output is printed in one piece when it finishes, followed by a summary. The exit code is 0 when all of them succeeded and otherwise that of the first one named that failed:
+
+```bash
+dip run --parallel phpcs phpstan phpunit
+```
+
+A script of your own passes its arguments on with `"$@"`, outside any other quotes: `dip exec app pnpm "$@"`. Written as `dip exec app "pnpm $*"` they are joined into one string, and spaces, quotes and `*` in them are lost; `dip validate` warns about it.
+
 A comment of the form `# Description: Run pending database migrations` near the top of a script becomes its description in the list.
 
 After upgrading dip, `dip update-commands` brings the scaffolded scripts up to date with the embedded templates. Missing scripts are added, outdated ones are replaced with the previous version saved under `.dip/commands.bak/` — numbered when an earlier backup is already there — and scripts you wrote yourself are left alone. `--dry-run` shows what would change. `dip init` records the template in `.dip/.template`; `dip update-commands none` updates the shared scripts only.
@@ -171,7 +181,7 @@ After upgrading dip, `dip update-commands` brings the scaffolded scripts up to d
 | --- | --- |
 | `dip env` | Show the project's environment variables. |
 | `dip env diff` | Compare `.dip/default.env` with `.dip/.env`. Values stay hidden unless `--show-values` is given, to keep secrets off the screen. |
-| `dip validate` | Check the `.dip` configuration. `--fix` applies the fixes that are safe and unambiguous. |
+| `dip validate` | Check the `.dip` configuration and how the project scripts pass their arguments on. `--fix` applies the fixes that are safe and unambiguous. |
 | `dip explain build [service]` | Show the build settings Compose resolves for a service. |
 | `dip doctor` | Check the runtime, proxy, certificates, DNS and ports. |
 | `dip cert` | Show the certificate's validity, the domains it covers and whether the CA is trusted. |

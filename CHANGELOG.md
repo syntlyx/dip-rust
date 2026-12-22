@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`dip run --parallel phpcs phpstan phpunit` runs several project scripts at once.** Each script's output is printed in one piece when it finishes, and a summary with times and exit codes comes last. The exit code is 0 when all of them succeeded and otherwise that of the first one named that failed.
+- **A project can say which dip it needs.** `.dip/min-version` holds a version such as `0.3.0`; an older dip refuses to work on the project and says to run `dip update`, rather than running its scripts with behaviour they do not expect. Releases up to 0.2.2 do not know the file and ignore it.
+- **`dip validate` warns about scripts that break their arguments.** `dip exec app "pnpm $*"` joins the arguments into one string, which the container's shell splits again at spaces, quotes and `*`. The warning names the file and line and shows the form that keeps them intact, `dip exec app pnpm "$@"`.
+
+### Changed
+
+- Every dependency is at its latest compatible version. This replaces serde 1.0.229, which was yanked.
+
 ## 0.2.2 — 2026-12-07
 
 A review of the code and of every template. Fixes across the project lifecycle, the proxy, `dip share`, `dip update` and the databases; `dip db migrate` now carries indexes and foreign keys in both directions and says what it cannot carry; all 17 templates start again on current runtimes; and dip says when a newer release is out.
