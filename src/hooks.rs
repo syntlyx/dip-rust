@@ -103,7 +103,7 @@ fn run_hook(
 }
 
 /// How long a hook's output is still read after the hook itself has exited.
-const STDOUT_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const STDOUT_GRACE: Duration = Duration::from_millis(500);
 
 fn run_hook_with_env(
     path: &Path,

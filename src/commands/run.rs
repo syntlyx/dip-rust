@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -34,10 +34,34 @@ pub fn run(script: Option<&str>, args: &[String], verbose: bool, no_color: bool)
         return print_commands_table(&commands_dir, &ctx.out);
     };
 
+    let script_path = resolve_script(&commands_dir, script)?;
+
+    if verbose {
+        ctx.out.info(&format!(
+            "Running: {} {}",
+            script_path.display(),
+            args.join(" ")
+        ));
+    }
+
+    let status = std::process::Command::new(&script_path)
+        .args(args)
+        .envs(ctx.rt.project.get_env())
+        .status()?;
+
+    if !status.success() {
+        std::process::exit(crate::runtime::exit_code(&status));
+    }
+
+    Ok(())
+}
+
+/// The file `dip run <script>` runs, made executable if it was not.
+pub fn resolve_script(commands_dir: &Path, script: &str) -> Result<PathBuf> {
     let script_path = commands_dir.join(script);
 
     if !script_path.exists() {
-        let available = list_scripts(&commands_dir);
+        let available = list_scripts(commands_dir);
         if available.is_empty() {
             anyhow::bail!(
                 "Script '{}' not found. No scripts in {}",
@@ -64,31 +88,13 @@ pub fn run(script: Option<&str>, args: &[String], verbose: bool, no_color: bool)
         .map_err(|_| anyhow::anyhow!("Script '{}' not found", script))?;
     let canonical_dir = commands_dir
         .canonicalize()
-        .unwrap_or_else(|_| commands_dir.clone());
+        .unwrap_or_else(|_| commands_dir.to_path_buf());
     if !canonical.starts_with(&canonical_dir) {
         anyhow::bail!("Script '{}' is outside the commands directory", script);
     }
 
     ensure_executable(&canonical)?;
-
-    if verbose {
-        ctx.out.info(&format!(
-            "Running: {} {}",
-            canonical.display(),
-            args.join(" ")
-        ));
-    }
-
-    let status = std::process::Command::new(&canonical)
-        .args(args)
-        .envs(ctx.rt.project.get_env())
-        .status()?;
-
-    if !status.success() {
-        std::process::exit(crate::runtime::exit_code(&status));
-    }
-
-    Ok(())
+    Ok(canonical)
 }
 
 // ─── table output ─────────────────────────────────────────────────────────────
@@ -193,16 +199,29 @@ mod tests {
     fn parse(argv: &[&str]) -> (Option<String>, Vec<String>, bool) {
         let cli = Cli::try_parse_from(std::iter::once("dip").chain(argv.iter().copied()))
             .unwrap_or_else(|e| panic!("dip {argv:?} did not parse: {e}"));
-        let Commands::Run { script_and_args } = cli.command else {
+        let Commands::Run {
+            parallel,
+            script_and_args,
+        } = cli.command
+        else {
             panic!("dip {argv:?} is not `dip run`");
         };
+        assert!(!parallel, "dip {argv:?} took a script's --parallel");
         let (script, args) = split_script(&script_and_args);
         (script.map(str::to_string), args.to_vec(), cli.verbose)
     }
 
     #[test]
     fn options_after_the_script_name_belong_to_the_script() {
-        for flag in ["-v", "--verbose", "-h", "--help", "--no-color", "-vvv"] {
+        for flag in [
+            "-v",
+            "--verbose",
+            "-h",
+            "--help",
+            "--no-color",
+            "-vvv",
+            "--parallel",
+        ] {
             let (script, args, verbose) = parse(&["run", "composer", flag, "install"]);
             assert_eq!(script.as_deref(), Some("composer"), "{flag}");
             assert_eq!(args, [flag, "install"], "{flag}");
@@ -237,5 +256,19 @@ mod tests {
         let (script, args, _) = parse(&["run"]);
         assert_eq!(script, None);
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn parallel_before_the_names_is_dips_own() {
+        let cli = Cli::try_parse_from(["dip", "run", "--parallel", "phpcs", "phpstan"]).unwrap();
+        let Commands::Run {
+            parallel,
+            script_and_args,
+        } = cli.command
+        else {
+            panic!("not `dip run`");
+        };
+        assert!(parallel);
+        assert_eq!(script_and_args, ["phpcs", "phpstan"]);
     }
 }

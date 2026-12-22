@@ -161,7 +161,14 @@ fn main() {
         )),
 
         // Custom scripts
-        Commands::Run { script_and_args } => {
+        Commands::Run {
+            parallel: true,
+            script_and_args,
+        } => exit_with(commands::run_parallel::run(&script_and_args, v, nc)),
+        Commands::Run {
+            parallel: false,
+            script_and_args,
+        } => {
             let (script, args) = commands::run::split_script(&script_and_args);
             commands::run::run(script, args, v, nc)
         }

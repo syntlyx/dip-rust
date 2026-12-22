@@ -76,6 +76,14 @@ done
 wait
 is "eight at once report eight codes" "$(cat "$WORKDIR"/parallel.* | tr '\n' ' ')" "0:0 1:1 2:2 3:3 4:4 5:5 6:6 7:7 "
 
+# The same through one `dip run`, with a failure between two successes.
+printf '#!/bin/sh\necho from-one\n' > .dip/commands/one
+printf '#!/bin/sh\n%s exec app sh -c "echo from-two; exit 9"\n' "$DIP" > .dip/commands/two
+printf '#!/bin/sh\necho from-three\n' > .dip/commands/three
+OUT=$("$DIP" run --parallel one two three 2>/dev/null)
+is "dip run --parallel exits with the failed script's code" "$?" "9"
+is "and prints what all of them wrote" "$(grep '^from-' <<<"$OUT" | sort | tr '\n' ' ')" "from-one from-three from-two "
+
 echo "==> the command runs exactly once"
 # Regression: a broken pipe was read as "the API attempt failed", and the
 # fallback ran the command a second time.

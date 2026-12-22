@@ -238,6 +238,12 @@ pub enum Commands {
     // ── Custom scripts ─────────────────────────────────────────────────────
     /// Run a script from .dip/commands/ (no args = list all scripts)
     Run {
+        /// Run several scripts at once: every word after it is a script name
+        ///
+        /// Each script's output is printed when it finishes. The exit code is
+        /// that of the first script named that failed.
+        #[arg(long)]
+        parallel: bool,
         /// Script name (file in .dip/commands/), then the arguments passed to it
         //
         // One positional on purpose. With the script in a field of its own,
