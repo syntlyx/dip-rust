@@ -445,7 +445,7 @@ fn detect() -> Box<dyn ContainerRuntime> {
 }
 
 fn detect_for_current_dir() -> Box<dyn ContainerRuntime> {
-    match ProjectConfig::load() {
+    match ProjectConfig::load_any_version() {
         Ok(project) => detect_for_project(&project),
         Err(_) => detect(),
     }

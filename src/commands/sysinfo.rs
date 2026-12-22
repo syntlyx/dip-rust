@@ -37,7 +37,7 @@ pub fn run(verbose: bool, no_color: bool) -> Result<()> {
     }
 
     // Project info if we're inside a project
-    match ProjectConfig::load() {
+    match ProjectConfig::load_any_version() {
         Ok(project) => {
             println!("{}", "─".repeat(60));
             println!(

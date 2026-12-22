@@ -1,8 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::commands::update::compare_versions;
 use crate::config;
 use crate::utils::env;
 
@@ -19,11 +21,22 @@ pub struct ProjectConfig {
 }
 
 impl ProjectConfig {
+    /// The project around the current directory. Refuses one whose
+    /// `min-version` is newer than this dip.
     pub fn load() -> Result<Self> {
-        let root_dir = find_project_root()
-            .ok_or_else(|| anyhow::anyhow!("Not a dip project: '.dip' directory not found"))?;
+        let (root_dir, dip_dir) = locate()?;
+        check_min_version(&dip_dir, env!("CARGO_PKG_VERSION"))?;
+        Self::load_from(root_dir, dip_dir)
+    }
 
-        let dip_dir = root_dir.join(format!(".{}", config::BIN_NAME));
+    /// `load` for the commands that have to answer in an outdated dip too:
+    /// the shell hook's `dip root`, whose errors nobody sees, and `sysinfo`.
+    pub fn load_any_version() -> Result<Self> {
+        let (root_dir, dip_dir) = locate()?;
+        Self::load_from(root_dir, dip_dir)
+    }
+
+    fn load_from(root_dir: PathBuf, dip_dir: PathBuf) -> Result<Self> {
         let env_file = dip_dir.join(".env");
         let default_env_file = dip_dir.join("default.env");
         let compose_file = dip_dir.join("docker-compose.yml");
@@ -118,6 +131,40 @@ impl ProjectConfig {
     }
 }
 
+/// The project's root and its `.dip` directory.
+fn locate() -> Result<(PathBuf, PathBuf)> {
+    let root_dir = find_project_root()
+        .ok_or_else(|| anyhow::anyhow!("Not a dip project: '.dip' directory not found"))?;
+    let dip_dir = root_dir.join(format!(".{}", config::BIN_NAME));
+    Ok((root_dir, dip_dir))
+}
+
+/// The oldest dip a project works with, in a file of its own: `.dip/.env` is
+/// not committed, and a copy made earlier would never hear of a new
+/// requirement in `default.env`.
+const MIN_VERSION_FILE: &str = "min-version";
+
+fn check_min_version(dip_dir: &Path, current: &str) -> Result<()> {
+    let path = dip_dir.join(MIN_VERSION_FILE);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    let required = content.trim();
+    let required = required.strip_prefix('v').unwrap_or(required);
+    match compare_versions(current, required) {
+        Some(Ordering::Less) => anyhow::bail!(
+            "This project needs dip v{required} or newer, and this is v{current} — run: dip update"
+        ),
+        Some(_) => Ok(()),
+        None => anyhow::bail!(
+            "{} has to hold a version such as {current}, not '{required}'",
+            path.display()
+        ),
+    }
+}
+
 fn find_project_root() -> Option<PathBuf> {
     let dir_name = format!(".{}", config::BIN_NAME);
     let mut current = std::env::current_dir().ok()?;
@@ -143,4 +190,44 @@ fn get_uid_gid() -> (String, String) {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
     (uid.to_string(), gid.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(content: &str, current: &str) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MIN_VERSION_FILE), content).unwrap();
+        check_min_version(dir.path(), current)
+    }
+
+    #[test]
+    fn a_project_without_a_min_version_takes_any_dip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_min_version(dir.path(), "0.0.1").is_ok());
+    }
+
+    #[test]
+    fn the_required_version_and_newer_ones_are_accepted() {
+        for current in ["0.3.0", "0.3.1", "0.10.0", "1.0.0"] {
+            assert!(check("0.3.0\n", current).is_ok(), "{current}");
+        }
+        assert!(check("v0.3.0", "0.3.0").is_ok());
+    }
+
+    #[test]
+    fn an_older_dip_is_told_to_update() {
+        let error = check("0.10.0\n", "0.9.9").unwrap_err().to_string();
+        assert!(error.contains("needs dip v0.10.0"), "{error}");
+        assert!(error.contains("dip update"), "{error}");
+    }
+
+    #[test]
+    fn a_min_version_that_is_not_a_version_is_an_error() {
+        for content in ["", "latest", "0.3"] {
+            let error = check(content, "0.3.0").unwrap_err().to_string();
+            assert!(error.contains(MIN_VERSION_FILE), "{error}");
+        }
+    }
 }
